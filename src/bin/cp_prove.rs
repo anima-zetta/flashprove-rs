@@ -15,7 +15,7 @@ use flashprove::field::Fp;
 use flashprove::gkr::driver::{
     ops_per_segment, DriverError, HeadSpec, LookupBounds, ProvedModel, SegmentBundle,
 };
-use flashprove::model::spec::ModelSpec;
+use flashprove::model::spec::{ModelSpec, Op};
 use flashprove::pcs::whir_stacked::Params;
 
 #[derive(Parser)]
@@ -52,6 +52,10 @@ struct Args {
     /// Prove only this segment (debugging; the output file holds one segment).
     #[arg(long)]
     only: Option<usize>,
+    /// Segments to prove at once. Segments share nothing, so they are independent; the
+    /// cap is memory, not logic (see `MEM_BUDGET`).
+    #[arg(long, default_value_t = 6)]
+    prover_threads: usize,
 }
 
 fn main() {
@@ -69,9 +73,7 @@ fn main() {
 
     // Reconstruct the window the engine actually ran: x + y + fill, zero-padded to
     // the embedding row count (the window length).
-    let l = trace
-        .window_len()
-        .unwrap_or(x.len() + y.len() + fill.len());
+    let l = trace.window_len().unwrap_or(x.len() + y.len() + fill.len());
     let mut window = Vec::with_capacity(l);
     window.extend_from_slice(&x);
     window.extend_from_slice(&y);
@@ -110,25 +112,67 @@ fn main() {
         .iter()
         .position(|cs| cs.iter().any(|c| c == &args.head_cell))
         .unwrap_or(segment_cells.len() - 1);
-    // One weight set for the run: the file's table of contents is parsed once, and a
-    // tensor stays committed while segments need it.
-    let mut set = flashprove::gkr::driver::WeightSet::from_file(&args.weights, Params::default())
+    // Segments are proved independently: each opens its own transcript, its own
+    // commitment and its own claims, and the only cross-segment ties are point openings
+    // recorded inside both segments. So they can run concurrently, and the result is the
+    // same proof, byte for byte. What limits concurrency is memory.
+    //
+    // Peak memory is dominated by the *tables a segment commits*, not by its trace cells
+    // alone: a committed value is held as a field element, again as the rate-1/2 codeword
+    // and once more in the Merkle tree its root needs. Measured, that is ~110 bytes per
+    // value for a weight tensor whose prover is alive (a 2^26 tensor costs ~7.5 GB) and
+    // ~32 bytes per value for the segment's own stacked witness. Two cliffs follow, and
+    // both are visible in the spec:
+    //
+    //   * a vocabulary-sized tensor costs several GB on its own, and
+    //   * every `requant` adds `digits` decompositions beside the cell it produces, so a
+    //     segment's own table is several times the size of its trace cells.
+    //
+    // Weights are committed on first claim and released after their last, so the weight
+    // side is the *largest* tensor a segment touches, not their sum.
+    const WEIGHT_BYTES_PER_VALUE: usize = 112;
+    const TABLE_BYTES_PER_VALUE: usize = 32;
+    let weight_index = flashprove::model::weights::WeightIndex::read(&args.weights)
         .unwrap_or_else(|e| panic!("weights {}: {e}", args.weights.display()));
-    let mut segments: Vec<SegmentBundle> = Vec::with_capacity(segment_cells.len());
-    for s in 0..segment_cells.len() {
-        if args.only.is_some_and(|o| o != s) {
-            continue;
-        }
-        let head = if s == head_segment {
-            Some(HeadSpec {
-                logits: args.head_cell.clone(),
-                token: head_token,
-                max: head_max,
-            })
-        } else {
-            None
-        };
-        // Own cells plus a copy of every input an earlier segment owns.
+    let padded = |n: usize| n.next_power_of_two();
+    let estimate: Vec<usize> = (0..segment_cells.len())
+        .map(|s| {
+            let cells: usize = segment_cells[s]
+                .iter()
+                .filter_map(|n| trace.shape(n))
+                .map(|(r, c)| padded(r * c))
+                .sum();
+            let biggest_weight = per_segment[s]
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Matmul { weight, .. } | Op::Embed { weight, .. } => {
+                        weight_index.shape(weight)
+                    }
+                    _ => None,
+                })
+                .map(|(r, c)| padded(r * c))
+                .max()
+                .unwrap_or(0);
+            WEIGHT_BYTES_PER_VALUE * biggest_weight
+                + TABLE_BYTES_PER_VALUE * cells * (args.digits + 1)
+        })
+        .collect();
+    const MEM_BUDGET: usize = 7 << 30;
+    // Alone when the estimate leaves no room for a second segment beside it. This is a
+    // property of the spec — a vocabulary-sized tensor, a long-window requant — rather
+    // than of a named op, so it holds as models grow; it replaces the `embed`/head-cell
+    // special cases, which encoded the same cliff by name.
+    let oversized = |s: usize| -> bool { estimate[s] > MEM_BUDGET / 2 };
+    let (big, small): (Vec<usize>, Vec<usize>) = (0..segment_cells.len())
+        .filter(|&s| args.only.is_none_or(|o| o == s))
+        .partition(|&s| oversized(s));
+
+    let prove_one = |s: usize| -> (usize, SegmentBundle) {
+        let head = (s == head_segment).then(|| HeadSpec {
+            logits: args.head_cell.clone(),
+            token: head_token,
+            max: head_max,
+        });
         let read = |name: &str| {
             trace
                 .cell(name)
@@ -141,17 +185,19 @@ fn main() {
                 cells.push(read(&name));
             }
         }
-        // Outgoing and incoming links: open our own cells (and the copies we hold) at
-        // the points the other segment reads.
         let extra = openings[s].clone();
-
         eprintln!(
-            "segment {s}/{}: {} cells, {} ops, {} links out",
+            "segment {s}/{}: {} cells, {} ops, {} links out, est {:.1} GB",
             segment_cells.len(),
             cells.len(),
             per_segment[s].len(),
-            extra.len()
+            extra.len(),
+            estimate[s] as f64 / (1u64 << 30) as f64
         );
+        // One set per segment: a tensor is read, committed and dropped on demand.
+        let mut set =
+            flashprove::gkr::driver::WeightSet::from_file(&args.weights, Params::default())
+                .unwrap_or_else(|e| panic!("weights {}: {e}", args.weights.display()));
         let t0 = std::time::Instant::now();
         let bundle = flashprove::gkr::driver::prove_segment_full(
             &per_segment[s],
@@ -167,8 +213,50 @@ fn main() {
         )
         .unwrap_or_else(|e: DriverError| panic!("segment {s}: {e:?}"));
         eprintln!("segment {s}: proved in {:.1}s", t0.elapsed().as_secs_f64());
-        segments.push(bundle);
+        (s, bundle)
+    };
+
+    let t_all = std::time::Instant::now();
+    let mut done: Vec<(usize, SegmentBundle)> = Vec::with_capacity(segment_cells.len());
+    // The oversized segments first, alone.
+    for &s in &big {
+        done.push(prove_one(s));
     }
+    // The rest, `--prover-threads` at a time.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = args.prover_threads.max(1).min(small.len().max(1));
+    if !small.is_empty() {
+        let rest: Vec<(usize, SegmentBundle)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= small.len() {
+                            break;
+                        }
+                        mine.push(prove_one(small[i]));
+                    }
+                    mine
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        done.extend(rest);
+    }
+    eprintln!(
+        "all {} segments in {:.1}s on {} thread(s) for {} of them",
+        done.len(),
+        t_all.elapsed().as_secs_f64(),
+        workers,
+        small.len()
+    );
+    done.sort_by_key(|(s, _)| *s);
+    let segments: Vec<SegmentBundle> = done.into_iter().map(|(_, b)| b).collect();
 
     let file = ProvedModel {
         segments,

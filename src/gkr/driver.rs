@@ -134,6 +134,29 @@ fn rope_dims((lr, lc): (usize, usize), dims: &crate::model::spec::Dims) -> Optio
     Some((flat / d, d))
 }
 
+/// The proof variant's name (debugging only).
+fn proof_name(p: &SegmentOpProof) -> &'static str {
+    match p {
+        SegmentOpProof::Add(_) => "add",
+        SegmentOpProof::AddRq { .. } => "add_rq",
+        SegmentOpProof::Mul(_) => "mul",
+        SegmentOpProof::Reshape(_) => "reshape",
+        SegmentOpProof::Gather(_) => "gather",
+        SegmentOpProof::MoeCombine { .. } => "moe_combine",
+        SegmentOpProof::MulRq { .. } => "mul_rq",
+        SegmentOpProof::Matmul { .. } => "matmul",
+        SegmentOpProof::Silu(_) => "silu",
+        SegmentOpProof::WeightedSum(_) => "weighted_sum",
+        SegmentOpProof::Norm(_) => "norm",
+        SegmentOpProof::Softmax { .. } => "softmax",
+        SegmentOpProof::Embed(_) => "embed",
+        SegmentOpProof::TopK { .. } => "top_k",
+        SegmentOpProof::Rope(_) => "rope",
+        SegmentOpProof::WeightedV(_) => "weighted_v",
+        SegmentOpProof::Scores(_) => "scores",
+    }
+}
+
 /// The op's name, for the [`DriverError::Unsupported`] report.
 fn op_name(op: &Op) -> &'static str {
     match op {
@@ -164,7 +187,12 @@ fn op_cells(op: &Op) -> Vec<&str> {
             .chain([output.as_str()])
             .collect(),
         Op::Mul { a, b, output, .. } => vec![a, b, output],
-        Op::Gather { input, choice, output, .. } => vec![input, choice, output],
+        Op::Gather {
+            input,
+            choice,
+            output,
+            ..
+        } => vec![input, choice, output],
         Op::Reshape { input, output, .. } => vec![input, output],
         _ => Vec::new(),
     }
@@ -550,8 +578,16 @@ impl WeightSet {
     ///
     /// A tensor with no claims has nothing to prove, so it is skipped rather than
     /// producing an empty proof.
-    pub fn prove_all(&mut self) -> Vec<(String, whir_stacked::SegmentCommitment, whir_stacked::Proof)> {
-        std::mem::take(&mut self.provers)
+    pub fn prove_all(
+        &mut self,
+    ) -> Vec<(String, whir_stacked::SegmentCommitment, whir_stacked::Proof)> {
+        // Sorted by name: a `HashMap`'s order differs per process, and the bundle's byte
+        // layout (hence the proof file) depends on this order. The verifier looks weights
+        // up by name, so any order verifies — but a reproducible proof is worth having.
+        let mut sorted: Vec<(String, SegmentProver)> =
+            std::mem::take(&mut self.provers).into_iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        sorted
             .into_iter()
             .filter(|(_, p)| p.num_claims() > 0)
             .map(|(name, p)| {
@@ -1140,9 +1176,7 @@ pub fn prove_segment_full(
                 let ch = plan.values(choice);
                 let mut idxs = Vec::with_capacity(experts);
                 for e in 0..experts {
-                    let idx: Vec<usize> = (0..rows)
-                        .filter(|p| ch[p * experts + e] != 0)
-                        .collect();
+                    let idx: Vec<usize> = (0..rows).filter(|p| ch[p * experts + e] != 0).collect();
                     let (trows, tcols) = plan
                         .logical(&terms[e])
                         .ok_or_else(|| DriverError::UnknownCell(terms[e].clone()))?;
@@ -1752,9 +1786,8 @@ pub fn prove_segment_full(
                     .zip(idxs.iter())
                     .map(|(t, i)| (seg.id(t), i.clone()))
                     .collect();
-                let combine = crate::gkr::segment::claim_scatter_add(
-                    &mut seg, co, &pairs, cols, &mut tr,
-                );
+                let combine =
+                    crate::gkr::segment::claim_scatter_add(&mut seg, co, &pairs, cols, &mut tr);
                 proofs.push(SegmentOpProof::MoeCombine {
                     selections,
                     combine,
@@ -2215,6 +2248,13 @@ pub fn verify_segment_with_head(
     // every claim in the list.
     let claims = crate::gkr::segment::Claims::new(&bundle.segment.claims);
     if bundle.segment.ops.len() != ops.len() {
+        if std::env::var("FLASHPROVE_DBG").is_ok() {
+            eprintln!(
+                "dbg: op count {} in the bundle vs {} in the spec",
+                bundle.segment.ops.len(),
+                ops.len()
+            );
+        }
         return false;
     }
     let wmap: std::collections::HashMap<
@@ -2918,16 +2958,36 @@ pub fn verify_segment_with_head(
                 }
             }
             (Op::Embed { weight, output }, SegmentOpProof::Embed(p)) => {
+                let dbg = std::env::var("FLASHPROVE_DBG").is_ok();
                 let Some(co) = bundle.segment.commitment.cell(output) else {
+                    if dbg {
+                        eprintln!("dbg: no output cell");
+                    }
                     return false;
                 };
                 if p.out != co {
+                    if dbg {
+                        eprintln!("dbg: p.out {co} != {} ({weight})", p.out);
+                    }
                     return false;
                 }
                 let Some((w_com, w_proof)) = wmap.get(weight.as_str()) else {
+                    if dbg {
+                        eprintln!(
+                            "dbg: no weight proof for {weight}; bundle has {:?}",
+                            bundle
+                                .weights
+                                .iter()
+                                .map(|w| w.0.as_str())
+                                .collect::<Vec<_>>()
+                        );
+                    }
                     return false;
                 };
                 if !check_preshared(weight, w_com, published) {
+                    if dbg {
+                        eprintln!("dbg: preshared mismatch for {weight}");
+                    }
                     return false;
                 }
                 let (l, hidden) = {
@@ -2950,7 +3010,17 @@ pub fn verify_segment_with_head(
                     return false;
                 }
             }
-            _ => return false,
+            _ => {
+                if std::env::var("FLASHPROVE_DBG").is_ok() {
+                    eprintln!(
+                        "dbg: op {i} is {} but the proof is {} ({} ops)",
+                        op_name(op),
+                        proof_name(proof),
+                        ops.len()
+                    );
+                }
+                return false;
+            }
         }
     }
 

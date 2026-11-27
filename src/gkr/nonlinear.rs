@@ -20,8 +20,7 @@ use crate::gkr::logup::{claim_eq_public, verify_eq_public, EqPublicProof};
 use crate::gkr::requant::{claim_requant, verify_requant, RequantCells, RequantSegmentProof};
 use crate::gkr::segment::{
     claim_mul, claim_sum_squares, claim_value_at_id, linear_finish, linear_verify, verify_mul,
-    verify_sum_squares, CellSegment, CellSegmentCommitment, MulSegmentProof,
-    SumSquaresProof, View,
+    verify_sum_squares, CellSegment, CellSegmentCommitment, MulSegmentProof, SumSquaresProof, View,
 };
 use crate::pcs::linear_claim::{LinearClaimProof, LinearH};
 use crate::pcs::transcript::Transcript;
@@ -825,7 +824,14 @@ pub fn claim_embed(
             .map(|j| crate::field::eq(&r, j) * Ext::from(col[start + j]))
             .sum();
         weight.claim_value(weight_cell, &[0], &weight_point, vec![weight_value]);
-        debug_assert_eq!(out_value, weight_value, "embed row matches the weight row");
+        // A mismatch means the window the proof asserts is not the window the trace
+        // ran: every later op is then unprovable, so fail here rather than emit a
+        // proof the verifier can only reject (`embed` is the first op of segment 0).
+        assert_eq!(
+            out_value, weight_value,
+            "embed row {t}: the trace's embedding is not the embedding of window token {token} \
+             (the trace and the prompt/output/fill files disagree)"
+        );
         rows.push(EmbedRow {
             row: token,
             out_point,
@@ -856,30 +862,56 @@ pub fn verify_embed(
     (l, hidden, vocab): (usize, usize, usize),
     tr: &mut Transcript,
 ) -> bool {
+    let dbg = std::env::var("FLASHPROVE_DBG").is_ok();
     if window.len() != l {
+        if dbg {
+            eprintln!("dbg embed: window {} vs l {l}", window.len());
+        }
         return false;
     }
     let Some(meta) = commitment.cells.get(proof.out) else {
+        if dbg {
+            eprintln!("dbg embed: no cell {}", proof.out);
+        }
         return false;
     };
     let (Some(wm), Some(wshape)) = (
         w_com.tables.get(proof.weight_cell).map(|t| t.m),
         w_com.tables.get(proof.weight_cell),
     ) else {
+        if dbg {
+            eprintln!(
+                "dbg embed: no weight table {} of {}",
+                proof.weight_cell,
+                w_com.tables.len()
+            );
+        }
         return false;
     };
     let _ = wshape;
     if proof.rows.len() != l {
+        if dbg {
+            eprintln!("dbg embed: rows {} vs l {l}", proof.rows.len());
+        }
         return false;
     }
     let hidden_bits = hidden.trailing_zeros() as usize;
     if !hidden.is_power_of_two() || proof.r.len() != hidden_bits {
+        if dbg {
+            eprintln!(
+                "dbg embed: hidden {hidden} bits {hidden_bits} r {}",
+                proof.r.len()
+            );
+        }
         return false;
     }
     tr.observe_val(Fp::new(proof.out as u64));
     tr.observe_val(Fp::new(proof.weight_cell as u64));
     let r: Vec<Ext> = (0..hidden_bits).map(|_| tr.sample_ext()).collect();
     if r != proof.r {
+        if dbg {
+            eprintln!("dbg embed: challenge mismatch");
+        }
         return false;
     }
 
@@ -888,15 +920,31 @@ pub fn verify_embed(
     let mut w_claims = Vec::with_capacity(l);
     for (t, row) in proof.rows.iter().enumerate() {
         if row.row != window[t] || row.row >= vocab {
+            if dbg {
+                eprintln!(
+                    "dbg embed: row {t} token {} vs window {} (vocab {vocab})",
+                    row.row, window[t]
+                );
+            }
             return false;
         }
         let (out_point, weight_point) = embed_points(t, row.row, &r, (hidden_bits, m_out, wm));
         if row.out_point != out_point || row.weight_point != weight_point {
+            if dbg {
+                eprintln!("dbg embed: row {t} points");
+            }
             return false;
         }
         if claim_value_at_id(commitment, claims, proof.out, &out_point) != Some(row.out_value)
             || row.out_value != row.weight_value
         {
+            if dbg {
+                let c = claim_value_at_id(commitment, claims, proof.out, &out_point);
+                eprintln!(
+                    "dbg embed: row {t} out {:?} claim {:?} weight {:?}",
+                    row.out_value, c, row.weight_value
+                );
+            }
             return false;
         }
         w_claims.push(crate::pcs::whir_stacked::Claim {
@@ -907,19 +955,26 @@ pub fn verify_embed(
         });
     }
 
-    crate::pcs::whir_stacked::verify(
+    let ok = crate::pcs::whir_stacked::verify(
         w_com,
         &w_claims,
         w_proof,
         &mut crate::pcs::transcript::new_challenger(),
-    )
+    );
+    if dbg && !ok {
+        eprintln!(
+            "dbg embed: weight opening failed ({} claims)",
+            w_claims.len()
+        );
+    }
+    ok
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::gkr::segment::Claims;
     use super::*;
     use crate::gkr::range::Decomp;
+    use crate::gkr::segment::Claims;
     use crate::gkr::segment::{verify, SegmentCells};
     use crate::model::spec::requant as requant_i64;
     use crate::pcs::transcript::new_challenger;
@@ -1070,7 +1125,12 @@ mod tests {
         );
         let claims = seg.claims().to_vec();
         let wproof = seg.prove(&mut new_challenger());
-        assert!(verify(&com, &Claims::new(&claims), &wproof, &mut new_challenger()));
+        assert!(verify(
+            &com,
+            &Claims::new(&claims),
+            &wproof,
+            &mut new_challenger()
+        ));
         let mut vtr = Transcript::new(&new_challenger());
         assert!(verify_norm_row(
             &com,
@@ -1217,7 +1277,12 @@ mod tests {
         let _ = (alpha, beta, table, big_n);
         let claims = seg.claims().to_vec();
         let wproof = seg.prove(&mut new_challenger());
-        assert!(verify(&com, &Claims::new(&claims), &wproof, &mut new_challenger()));
+        assert!(verify(
+            &com,
+            &Claims::new(&claims),
+            &wproof,
+            &mut new_challenger()
+        ));
         let mut vtr = Transcript::new(&new_challenger());
         assert!(verify_softmax_row(
             &com,
