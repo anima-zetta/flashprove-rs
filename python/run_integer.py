@@ -59,8 +59,10 @@ def _norm(name: str) -> str:
     Only whole numeric path *components* are wildcarded: `residual_1` and
     `residual_2` keep separate roles, because their pre-shift magnitudes differ by
     2^6 in an uncalibrated model and one shared shift makes the calibration
-    oscillate.
+    oscillate. A row shard's `#k` suffix is dropped: every shard of one tensor has the
+    same distribution, so they share one shift.
     """
+    name = name.split("#")[0]
     return ".".join("*" if part.isdigit() else part for part in name.split("."))
 
 
@@ -356,7 +358,10 @@ def run(spec, weights, window, output_pos=None, stats=None) -> dict:
 
     if output_pos is None:
         output_pos = len(window) - 1
-    logits = env["logits"]  # [L, vocab]
+    # The final logits: one cell, or one per vocabulary shard (`spec.head`), in
+    # vocabulary order. The argmax is over the concatenation.
+    head_cells = spec.get("head") or ["logits"]
+    logits = np.concatenate([env[name] for name in head_cells], axis=1)  # [L, vocab_pad]
     head_token = int(np.argmax(logits[output_pos]))
     return {
         "segments": [{"head_token": head_token, "cells": cells}],

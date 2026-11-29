@@ -50,7 +50,6 @@ impl CommittedConfig {
     /// [`Self::derive`] over a cell *provider*, so the prover can read only the cells the
     /// bounds actually look at instead of holding the whole trace.
     pub fn derive_with(spec: &ModelSpec, get: impl Fn(&str) -> Option<crate::model::Cell>) -> Self {
-
         let mut silu_lo = i64::MAX;
         let mut silu_hi = i64::MIN;
         let mut exp_lo = 0i64;
@@ -59,10 +58,22 @@ impl CommittedConfig {
         let mut score_lo = i64::MAX;
         let mut score_hi = i64::MIN;
 
-        if let Some(c) = get("logits") {
-            for &v in &c.values {
-                score_lo = score_lo.min(v);
-                score_hi = score_hi.max(v);
+        if spec.head.is_empty() {
+            if let Some(c) = get("logits") {
+                for &v in &c.values {
+                    score_lo = score_lo.min(v);
+                    score_hi = score_hi.max(v);
+                }
+            }
+        } else {
+            // A sharded vocabulary: the sign table has to cover every shard.
+            for name in &spec.head {
+                if let Some(c) = get(name) {
+                    for &v in &c.values {
+                        score_lo = score_lo.min(v);
+                        score_hi = score_hi.max(v);
+                    }
+                }
             }
         }
 

@@ -13,7 +13,7 @@ This document is about *how it works under the hood*. For commands and layout, s
 ## Scale
 
 The target is **OLMoE-1B-7B** in full: 16 MoE layers, hidden 2048, 64 experts with 8 active,
-vocab 50304, a 64-token window — 6.9 GB of `int8` weights, 163 segments. Nothing in the Rust is
+vocab 50304, a 64-token window — 6.9 GB of `int8` weights, 171 segments. Nothing in the Rust is
 model-specific: the architecture comes from a spec JSON and the weights from a pre-committed file.
 The full model is proved end to end here; a reduced configuration (one layer, 32k vocabulary) is
 kept as the fast development loop.
@@ -172,9 +172,9 @@ checked in parallel with the segments.
 The same independence is what `cp_prove --prover-threads` exploits: segments are proved
 concurrently, and because each one opens its own transcript the proof does not depend on the
 schedule — one thread, six threads and the Metal kernels produce byte-identical files. Memory,
-not logic, sets the cap: a segment whose trace cells estimate over half the budget, the segment
-holding `embed`, and the head's segment (both plan a vocabulary-sized derived table) run one at a
-time; the rest share the workers.
+not logic, sets the cap: a segment whose tables are estimated over half the budget runs one at a
+time; the rest share the workers. The output projection is committed in row shards partly for
+exactly this reason — one vocabulary-wide segment could never share.
 
 ---
 
@@ -229,15 +229,23 @@ a 64-token window; 163 segments):
 
 | step | time | peak RSS |
 |---|---|---|
-| `cp_commit` (weights, pre-shared roots) | 319 s | 6.1 GB |
-| `cp_prove --prover-threads 6` | **28 min** (was 100 min sequentially) | 11.4 GB |
-| `cp_verify` | 15.3 s wall, 103 s CPU | 4.7 GB |
-| proof file | 819 MB | — |
-| weights / trace | 6.9 GB / 543 MB | — |
+| `cp_commit` (weights, pre-shared roots) | 323 s | 6.0 GB |
+| `cp_prove --prover-threads 6` | **26 min** (was 100 min sequentially) | 8.5 GB |
+| `cp_verify` | 15.9 s wall, 100 s CPU | 5.3 GB |
+| proof file | 817 MB | — |
+| weights / trace | 6.9 GB / 549 MB | — |
 
-Segments are independent, so 163 of them keep six workers busy: the summed segment time is
-6,984 s against 1,657 s of wall clock. Two segments cannot share memory and are proved alone —
-the `embed` one and the head's, which each commit a 2^27-value vocabulary tensor.
+The output projection is committed in **eight row shards** (`lm_head#0..#7`, 8192 vocabulary rows
+each), each produced by its own op, cell and segment. Without that, the head segment alone needed
+303 s and 10.5 GB, because a `requant` over a vocabulary-wide row expands into tens of tables: it
+was both the largest table in the model and the reason one prover had to hold the whole
+vocabulary. Sharded, those segments take ~28 s each, are ordinary members of the worker pool, and
+peak per segment drops from ~10 GB to ~2 GB.
+
+Segments are independent, so 170 of the 171 keep six workers busy: 8,050 s of summed segment time
+against 1,581 s of wall clock. One segment still runs alone: the first, which carries `embed` and
+all of layer 0 (2^27 of derived tables, 7.5 GB estimated), and at 252 s it is now the critical
+path — not the tail.
 
 **Reduced configuration** (`olmoe/config_small.json`: **1** MoE layer, hidden 2048, 64 experts,
 8 active, vocab 32768; the same 64-token window):
@@ -245,15 +253,15 @@ the `embed` one and the head's, which each commit a 2^27-value vocabulary tensor
 | step | time | peak RSS |
 |---|---|---|
 | `cp_commit` (weights, pre-shared roots) | 36 s | 7.0 GB |
-| `cp_prove --prover-threads 6` | 318 s | 9.9 GB |
-| `cp_verify` | 4.9 s wall, 7.3 s CPU | 0.9 GB |
-| proof file | 53.3 MB | — |
+| `cp_prove --prover-threads 6` | 219 s | 8.0 GB |
+| `cp_verify` | 4.2 s wall, 6.4 s CPU | 0.9 GB |
+| proof file | 55.0 MB | — |
 | trace (flat binary, `i32`) | 39.3 MB | — |
 
-Verification details at that scale: eleven segments verify in 0.1–3.4 s each (the first
-segment carries the attention and the embedding). Proving: the `embed` segment takes 134 s and
-the head's 130 s, each proved alone; the other nine take 11–43 s and share six workers
-(318 s wall in total). Without the Metal kernels the same parallel run is *slower* than the
+Verification details at that scale: nineteen segments verify in 0.1–3.4 s each (the first
+segment carries the attention and the embedding; the last eight are the logits shards). Proving:
+the `embed` segment takes 134 s and the eight logits shards ~10 s each, and only the first is
+proved alone. Without the Metal kernels the same parallel run is *slower* than the
 sequential CPU one (627 s vs ~460 s): on the CPU the prover is limited by memory bandwidth,
 not by cores.
 
@@ -266,8 +274,8 @@ is CPU-only.
 Which segments run alone is decided from the spec, not by op name: a segment's peak is estimated
 as the largest weight tensor it commits (~110 bytes per committed value) plus its own stacked
 table (its cells times `digits + 1`, ~32 bytes per value), and anything over half the memory
-budget waits for the workers to drain. That is what puts the two 2^27 vocabulary tensors by
-themselves and keeps a typical segment sharing.
+budget waits for the workers to drain. That is what puts `embed` plus layer 0 (2^27 of derived
+tables) by itself and keeps every other segment sharing.
 
 ---
 
@@ -283,9 +291,9 @@ Working end to end: commit → prove → verify, `accept`, 72 library + 2 integr
 - **Not zero-knowledge, deliberately.** OLMoE is open-weight, so hiding the weights buys nothing —
   the proof buys integrity, not confidentiality. The witness is the trace (prompt and activations),
   so request privacy would need a real ZK layer.
-- Full OLMoE-1B-7B is proved end to end here: `accept` in 15.3 s, 819 MB proof, 28 min to prove
-  on 6 threads. The two vocabulary-sized weight tensors are the memory cliff (`2^27` values each,
-  ~7 GB held by one prover), and they are what keeps one segment from sharing workers.
+- Full OLMoE-1B-7B is proved end to end here: `accept` in 15.9 s, 817 MB proof, 26 min to prove
+  on 6 threads. The head claim is over the last *prompt* position of the proved window, which the
+  proof states and the verifier re-derives from the logits cells; `head_token` is its argmax.
 - The quantization is ours, not a faithful OLMoE: per-tensor-max weights, calibrated power-of-two
   activation scales.
 - WHIR parameters are a first working choice (`security_level = 100`), below the paper's 128-bit

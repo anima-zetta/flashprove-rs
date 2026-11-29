@@ -105,8 +105,8 @@ pub struct SegmentOutput {
     pub claims: Vec<CellClaim>,
     pub proof: whir_stacked::Proof,
     pub ops: Vec<SegmentOpProof>,
-    /// The head argmax, when this segment carries it.
-    pub head: Option<crate::gkr::head::HeadSegmentProof>,
+    /// The head claims this segment carries: one per logits shard it produced.
+    pub heads: Vec<crate::gkr::head::HeadSegmentProof>,
 }
 
 /// Why a segment could not be driven.
@@ -254,7 +254,7 @@ pub fn prove_segment(
         claims,
         proof,
         ops: proofs,
-        head: None,
+        heads: Vec::new(),
     })
 }
 
@@ -279,7 +279,7 @@ pub fn prove_segment_with_weights(
         bounds,
         params,
         window,
-        None,
+        &[],
     )
 }
 
@@ -304,7 +304,7 @@ pub fn verify_segment_with_weights(
         (digits, alpha, beta, rec_q, eps),
         bounds,
         window,
-        None,
+        &[],
     )
 }
 
@@ -738,10 +738,18 @@ pub fn check_preshared(
 /// The head argmax, which is a segment *tail* rather than an `Op`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadSpec {
-    /// The logits cell; its last row is the one being checked.
+    /// One logits shard.
     pub logits: String,
-    pub token: usize,
+    /// The *position* whose row is checked — the last prompt position, which is where a
+    /// causal model's next-token prediction is read off. Public: the prover states it in
+    /// the proof and the verifier checks the argmax on exactly that row.
+    pub row: usize,
+    /// The column of that shard holding `head_token`, when this shard holds it.
+    pub token: Option<usize>,
     pub max: i64,
+    /// The shard's column count, fixed by the public layout: every shard of the
+    /// vocabulary is the same width, so the shards tile it exactly.
+    pub cols: usize,
 }
 
 /// A segment proved together with the weight roots it opened against.
@@ -821,11 +829,36 @@ fn op_inputs(op: &Op) -> Vec<&str> {
 /// the later one and tied back by a [`link_point`] opening, so no claim ever needs
 /// another segment's root.
 pub fn plan_segments(ops: &[Op], cells: &[String], max_cells: usize) -> Vec<Vec<String>> {
+    plan_segments_split(ops, cells, max_cells, &[])
+}
+
+/// [`plan_segments`], but each cell in `split_at` starts a new segment.
+///
+/// The vocabulary shards of the output projection are like that: each is a whole
+/// `requant` decomposition over a vocabulary-wide row, so proving several of them in one
+/// segment reproduces exactly the table the sharding was meant to remove.
+///
+/// Both sides pass `spec.head`, so the split is derived from public data.
+pub fn plan_segments_split(
+    ops: &[Op],
+    cells: &[String],
+    max_cells: usize,
+    split_at: &[String],
+) -> Vec<Vec<String>> {
     let max_cells = max_cells.max(1);
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut cur: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for op in ops {
+        // An op that produces a cell in `split_at` gets a segment of its own, plus
+        // whatever its derived tables need.
+        if op_outputs(op)
+            .iter()
+            .any(|n| split_at.iter().any(|s| s == n))
+            && !cur.is_empty()
+        {
+            out.push(std::mem::take(&mut cur));
+        }
         for name in op_outputs(op) {
             if seen.insert(name.to_string()) {
                 cur.push(name.to_string());
@@ -965,7 +998,7 @@ pub fn prove_segment_with_head(
     bounds: &LookupBounds,
     params: Params,
     window: &[usize],
-    head: Option<&HeadSpec>,
+    heads: &[HeadSpec],
 ) -> Result<SegmentBundle, DriverError> {
     prove_segment_full(
         ops,
@@ -976,7 +1009,7 @@ pub fn prove_segment_with_head(
         bounds,
         params,
         window,
-        head,
+        heads,
         &[],
     )
 }
@@ -993,10 +1026,10 @@ pub fn prove_segment_full(
     bounds: &LookupBounds,
     params: Params,
     window: &[usize],
-    head: Option<&HeadSpec>,
+    heads: &[HeadSpec],
     extra: &[(String, Vec<Ext>)],
 ) -> Result<SegmentBundle, DriverError> {
-    let _ = (dims, window, head);
+    let _ = (dims, window, heads);
 
     // Pass 1: plan every derived cell, keeping the names for the claim pass.
     let mut plan = crate::gkr::plan::Plan::new(cells);
@@ -1539,16 +1572,24 @@ pub fn prove_segment_full(
         }
     }
 
-    // The head is a segment tail: its cells must be planned before the seal too.
-    let mut head_plan = None;
-    if let Some(h) = head {
+    // The head is a segment tail: its cells must be planned before the seal too. One
+    // claim per logits shard this segment holds, so a vocabulary committed in row shards
+    // is proved by the shards' own segments.
+    let mut head_plan = Vec::with_capacity(heads.len());
+    for (k, h) in heads.iter().enumerate() {
         let Some((rows, n)) = plan.logical(&h.logits) else {
             return Err(DriverError::UnknownCell(h.logits.clone()));
         };
-        let row = rows - 1;
+        let row = h.row;
+        if row >= rows {
+            return Err(DriverError::ShapeMismatch(format!(
+                "{}: head row {row} of {rows}",
+                h.logits
+            )));
+        }
         let xs = plan.values(&h.logits).to_vec();
         let scores: Vec<i64> = xs[row * n..(row + 1) * n].to_vec();
-        let prefix = "__head";
+        let prefix = format!("__head{k}");
         plan.add(&format!("{prefix}.scores"), n, 1, scores);
         plan.add(&format!("{prefix}.ones"), n, 1, vec![1i64; n]);
         let table = bounds.head_table(h.max, alpha, beta);
@@ -1560,7 +1601,7 @@ pub fn prove_segment_full(
             &table,
             bounds.score_big_n(),
         );
-        head_plan = Some((row, n, lookup));
+        head_plan.push((row, n, lookup));
     }
 
     eprintln!("  planned; sealing");
@@ -2106,23 +2147,21 @@ pub fn prove_segment_full(
         }
     }
 
-    let head_proof = match (head, head_plan) {
-        (Some(h), Some((row, n, lookup))) => {
-            let logits = seg.id(&h.logits);
-            let lc = lookup.cells(&seg);
-            let ones = lc.output;
-            Some(crate::gkr::head::claim_head(
-                &mut seg,
-                lc,
-                ones,
-                (logits, row, n, h.token, h.max),
-                (alpha, beta),
-                (&bounds.head_table(h.max, alpha, beta), bounds.score_big_n()),
-                &mut tr,
-            ))
-        }
-        _ => None,
-    };
+    let mut head_proofs = Vec::with_capacity(heads.len());
+    for (h, (row, n, lookup)) in heads.iter().zip(head_plan) {
+        let logits = seg.id(&h.logits);
+        let lc = lookup.cells(&seg);
+        let ones = lc.output;
+        head_proofs.push(crate::gkr::head::claim_head(
+            &mut seg,
+            lc,
+            ones,
+            (logits, row, n, h.token, h.max),
+            (alpha, beta),
+            (&bounds.head_table(h.max, alpha, beta), bounds.score_big_n()),
+            &mut tr,
+        ));
+    }
 
     // Outgoing cross-segment links: open this segment's own cells at the points the
     // later segments will read. Those points are public, so the verifier replays them
@@ -2141,7 +2180,7 @@ pub fn prove_segment_full(
             claims,
             proof,
             ops: proofs,
-            head: head_proof,
+            heads: head_proofs,
         },
         weights: set.prove_all(),
     })
@@ -2241,9 +2280,9 @@ pub fn verify_segment_with_head(
     (digits, alpha, beta, rec_q, eps): (usize, Fp, Fp, u32, f64),
     bounds: &LookupBounds,
     window: &[usize],
-    head: Option<&HeadSpec>,
+    heads: &[HeadSpec],
 ) -> bool {
-    let _ = (dims, window, head);
+    let _ = (dims, window, heads);
     // One `cell -> claims` index for the whole segment: value lookups were scanning
     // every claim in the list.
     let claims = crate::gkr::segment::Claims::new(&bundle.segment.claims);
@@ -3024,11 +3063,13 @@ pub fn verify_segment_with_head(
         }
     }
 
-    // The head tail.
-    if let Some(h) = head {
-        let Some(hp) = bundle.segment.head.as_ref() else {
-            return false;
-        };
+    // The head tail: one claim per logits shard this segment holds. A shard with
+    // `head_token` must have it at `head_max`; every other shard only has to stay at or
+    // below `head_max`.
+    if bundle.segment.heads.len() != heads.len() {
+        return false;
+    }
+    for (h, hp) in heads.iter().zip(&bundle.segment.heads) {
         let Some(logits) = bundle.segment.commitment.cell(&h.logits) else {
             return false;
         };
@@ -3036,10 +3077,11 @@ pub fn verify_segment_with_head(
             let m = &bundle.segment.commitment.cells[logits];
             (m.logical_rows, m.logical_cols)
         };
-        // The vocabulary is padded to a power of two, and the padding rows carry zero
-        // logits, so they can tie the maximum. A token index in the padding is not a
-        // token, so reject it.
-        if h.token >= dims.vocab {
+        // The token must be a column of the shard that claims it, and a real token: the
+        // vocabulary is padded to a power of two, and padding columns carry zeros, so a
+        // token index in the padding is not a token. A shard whose width is not the
+        // public one would leave part of the vocabulary unconstrained.
+        if n != h.cols || h.row >= rows || h.token.is_some_and(|t| t >= n || t >= dims.vocab) {
             return false;
         }
         let table = bounds.head_table(h.max, alpha, beta);
@@ -3047,7 +3089,7 @@ pub fn verify_segment_with_head(
             &bundle.segment.commitment,
             &claims,
             hp,
-            (logits, rows - 1, n, h.token),
+            (logits, h.row, n, h.token),
             (&table, bounds.score_big_n()),
             &mut tr,
         ) {
@@ -3073,6 +3115,9 @@ pub struct ProvedModel {
     pub bounds: LookupBounds,
     pub head_token: usize,
     pub head_max: i64,
+    /// The position whose logits row the argmax is read off — the last prompt position.
+    pub output_pos: usize,
+    /// The segment whose logits shard holds `head_token`.
     pub head_segment: usize,
 }
 
@@ -3131,7 +3176,7 @@ pub fn verify_links(
     spec: &crate::model::spec::ModelSpec,
     max_cells: usize,
 ) -> bool {
-    let plan = plan_segments(&spec.ops, &spec.cells, max_cells);
+    let plan = plan_segments_split(&spec.ops, &spec.cells, max_cells, &spec.head);
     if plan.len() != file.segments.len() {
         return false;
     }
@@ -3696,6 +3741,7 @@ mod tests {
             weights: Vec::new(),
             ops: ops.clone(),
             cells: vec!["x".into(), "p".into(), "q".into()],
+            head: Vec::new(),
         };
         let bounds = LookupBounds {
             silu_lo: -1,
@@ -3747,7 +3793,7 @@ mod tests {
                     &bounds,
                     Params::default(),
                     &[],
-                    None,
+                    &[],
                     &extra,
                 )
                 .unwrap(),
@@ -3759,6 +3805,7 @@ mod tests {
             bounds,
             head_token: 0,
             head_max: 0,
+            output_pos: 0,
             head_segment: 1,
         };
         assert!(verify_links(&file, &spec, 1), "honest links verify");
@@ -3823,6 +3870,7 @@ mod tests {
             weights: Vec::new(),
             ops: Vec::new(),
             cells: Vec::new(),
+            head: Vec::new(),
         };
         let trace = crate::model::Trace {
             segments: Vec::new(),
@@ -4663,8 +4711,10 @@ mod tests {
         let ops: Vec<Op> = Vec::new();
         let spec = HeadSpec {
             logits: "logits".into(),
-            token,
+            row: rows - 1,
+            token: Some(token),
             max: head_max,
+            cols: n,
         };
         let bundle = prove_segment_with_head(
             &ops,
@@ -4675,7 +4725,7 @@ mod tests {
             &bounds,
             Params::default(),
             &[],
-            Some(&spec),
+            std::slice::from_ref(&spec),
         )
         .expect("drivable");
         let published = std::collections::HashMap::new();
@@ -4688,12 +4738,12 @@ mod tests {
             (1, alpha, beta, 8, 0.0),
             &bounds,
             &[],
-            Some(&spec)
+            std::slice::from_ref(&spec)
         ));
 
         // A token that is not the maximum of that row is rejected.
         let bad = HeadSpec {
-            token: 0,
+            token: Some(0),
             max: head_max,
             ..spec.clone()
         };
@@ -4706,7 +4756,109 @@ mod tests {
             (1, alpha, beta, 8, 0.0),
             &bounds,
             &[],
-            Some(&bad)
+            std::slice::from_ref(&bad)
         ));
+    }
+
+    #[test]
+    fn head_shards_are_bounded_one_by_one() {
+        let alpha = Fp::new(11);
+        let beta = Fp::new(5);
+        let mut bounds = base_bounds();
+        bounds.score_lo = 0;
+        bounds.score_hi = 9;
+        let dims = crate::model::spec::Dims {
+            hidden: 2,
+            vocab: 8,
+            layers: 1,
+            heads: 1,
+            head_dim: 2,
+            experts: 2,
+            active: 1,
+            intermediate: 2,
+        };
+        // Two shards of four logits each; row 1 is the row the head reads. The token is
+        // column 5 of the concatenation: shard 1, column 1 (score 9). Shard 0 peaks at 7.
+        let (rows, n) = (2usize, 4usize);
+        let shard0 = vec![1i64, 2, 3, 4, 5, 7, 3, 2];
+        let shard1 = vec![1i64, 4, 2, 3, 9, 9, 3, 7];
+        let head_max = 9;
+        let cells = vec![
+            Cell::new("logits#0", rows, n, shard0),
+            Cell::new("logits#1", rows, n, shard1),
+        ];
+        let specs = vec![
+            HeadSpec {
+                logits: "logits#0".into(),
+                row: rows - 1,
+                token: None,
+                max: head_max,
+                cols: n,
+            },
+            HeadSpec {
+                logits: "logits#1".into(),
+                row: rows - 1,
+                token: Some(1),
+                max: head_max,
+                cols: n,
+            },
+        ];
+        let bundle = prove_segment_with_head(
+            &[],
+            &cells,
+            &mut WeightSet::new(&[], Params::default()),
+            &dims,
+            (1, alpha, beta, 8, 0.0),
+            &bounds,
+            Params::default(),
+            &[],
+            &specs,
+        )
+        .expect("drivable");
+        let published = std::collections::HashMap::new();
+        let verify = |heads: &[HeadSpec]| {
+            verify_segment_with_head(
+                &[],
+                &bundle,
+                &published,
+                &[],
+                &dims,
+                (1, alpha, beta, 8, 0.0),
+                &bounds,
+                &[],
+                heads,
+            )
+        };
+        assert!(verify(&specs));
+
+        // A dropped shard: one claim instead of two, so a block of the vocabulary would be
+        // unconstrained.
+        assert!(!verify(&specs[1..]));
+
+        // The token claimed against the wrong shard: its column is not `head_max` there.
+        let wrong = vec![
+            HeadSpec {
+                token: Some(1),
+                ..specs[0].clone()
+            },
+            HeadSpec {
+                token: None,
+                ..specs[1].clone()
+            },
+        ];
+        assert!(!verify(&wrong));
+
+        // A shard wider than the public layout: the columns would not tile the vocabulary.
+        let wide = vec![
+            HeadSpec {
+                token: Some(1),
+                ..specs[0].clone()
+            },
+            HeadSpec {
+                cols: 8,
+                ..specs[1].clone()
+            },
+        ];
+        assert!(!verify(&wide));
     }
 }

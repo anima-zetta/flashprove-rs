@@ -17,7 +17,8 @@ from run_integer import RECIP_Q, op_role
 SEED_MM = 4
 
 
-def gen_spec(cfg: dict, shifts: dict, sparse_moe: bool = True) -> dict:
+def gen_spec(cfg: dict, shifts: dict, sparse_moe: bool = True,
+             lm_shards: int = 8) -> dict:
     hidden = cfg["hidden_size"]
     layers = cfg["num_hidden_layers"]
     heads = cfg["num_attention_heads"]
@@ -45,7 +46,16 @@ def gen_spec(cfg: dict, shifts: dict, sparse_moe: bool = True) -> dict:
 
     weights = []
     weights.append({"name": "embed_tokens", "rows": vocab_pad, "cols": hidden})
-    weights.append({"name": "lm_head", "rows": vocab_pad, "cols": hidden})
+    # The output projection is committed in row shards: `logits = x · lm_headᵀ`, so a block
+    # of weight rows is a block of vocabulary *columns*, and each block is produced by its
+    # own op, cell and segment. That is what keeps one prover from having to hold the whole
+    # vocabulary: its requant decompositions (tens of tables over the logits cell) are the
+    # largest table in the model, and they shard with it.
+    if vocab_pad % lm_shards != 0:
+        sys.exit(f"vocabulary {vocab_pad} does not split into {lm_shards} shards")
+    shard_rows = vocab_pad // lm_shards
+    for k in range(lm_shards):
+        weights.append({"name": f"lm_head#{k}", "rows": shard_rows, "cols": hidden})
     weights.append({"name": "norm", "rows": 1, "cols": hidden})
 
     for l in range(layers):
@@ -152,9 +162,13 @@ def gen_spec(cfg: dict, shifts: dict, sparse_moe: bool = True) -> dict:
 
     ops.append({"op": "norm", "input": prev, "weight": "norm", "output": "final_norm", "eps": 1e-6})
     cells.append("final_norm")
-    ops.append({"op": "matmul", "input": "final_norm", "weight": "lm_head",
-                "output": "logits"})
-    cells.append("logits")
+    for k in range(lm_shards):
+        ops.append({"op": "matmul", "input": "final_norm", "weight": f"lm_head#{k}",
+                    "output": f"logits#{k}"})
+        cells.append(f"logits#{k}")
+    # The head proof runs one claim per shard, in this order: the shards concatenate to
+    # the whole vocabulary row, so the argmax is over them in sequence.
+    head_cells = [f"logits#{k}" for k in range(lm_shards)]
 
     # Bind every op to its role's shift. An empty table is the calibration seed
     # (every matmul at `SEED_MM`); a *non-empty* table that misses a role is a typo.
@@ -177,7 +191,8 @@ def gen_spec(cfg: dict, shifts: dict, sparse_moe: bool = True) -> dict:
     if missing and shifts:
         sys.exit(f"no calibrated shift for {sorted(set(missing))}; re-run python/calibrate.py")
 
-    return {"dims": dims, "weights": weights, "ops": ops, "cells": cells}
+    return {"dims": dims, "weights": weights, "ops": ops, "cells": cells,
+            "head": head_cells}
 
 
 def main() -> None:
@@ -187,6 +202,8 @@ def main() -> None:
     parser.add_argument("--out", default="data/olmoe.json")
     parser.add_argument("--dense-moe", action="store_true",
                         help="run every expert on every position (the pre-sparse layout)")
+    parser.add_argument("--lm-shards", type=int, default=8,
+                        help="how many row shards the output projection is split into")
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -195,7 +212,7 @@ def main() -> None:
     if os.path.exists(args.shifts):
         with open(args.shifts) as f:
             shifts = json.load(f)
-    spec = gen_spec(cfg, shifts, sparse_moe=not args.dense_moe)
+    spec = gen_spec(cfg, shifts, sparse_moe=not args.dense_moe, lm_shards=args.lm_shards)
     with open(args.out, "w") as f:
         json.dump(spec, f, indent=1)
     print(f"wrote {args.out}: {len(spec['weights'])} weights, "

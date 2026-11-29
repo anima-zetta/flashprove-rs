@@ -94,6 +94,17 @@ def main():
         spec_names = {w["name"] for w in spec_weights}
         spec_shapes = {w["name"]: (w["rows"], w["cols"]) for w in spec_weights}
 
+    # A base tensor can be committed in row shards (`lm_head#0`, `lm_head#1`, ...), so the
+    # spec names the shards and the checkpoint stores the whole tensor: quantise once and
+    # write each row block under its shard name.
+    shards_of: dict[str, list[tuple[int, str, int, int]]] = {}
+    for name, (rows, cols) in spec_shapes.items():
+        base, _, idx = name.partition("#")
+        if idx:
+            shards_of.setdefault(base, []).append((int(idx), name, rows, cols))
+    for v in shards_of.values():
+        v.sort()
+
     index_path = os.path.join(args.dir, "model.safetensors.index.json")
     with open(index_path) as f:
         index = json.load(f)
@@ -105,6 +116,17 @@ def main():
     count = 0
     with open(args.out, "wb") as out:
         out.write(struct.pack("<I", 0))
+
+        def emit(name, vals):
+            nonlocal count
+            nb = name.encode("utf-8")
+            rows, cols = vals.shape
+            out.write(struct.pack("<H", len(nb)))
+            out.write(nb)
+            out.write(struct.pack("<II", rows, cols))
+            out.write(vals.astype(np.int8).tobytes())
+            count += 1
+
         for shard in shards:
             f, header, data_start = read_shard(os.path.join(args.dir, shard))
             try:
@@ -112,11 +134,25 @@ def main():
                     if key == "__metadata__":
                         continue
                     name = rename(key)
-                    if spec_names is not None and name not in spec_names:
+                    sharded = shards_of.get(name)
+                    if spec_names is not None and name not in spec_names and not sharded:
                         continue
                     vals = quantize(read_tensor(f, data_start, name, info))
                     if vals.ndim == 1:
                         vals = vals.reshape(1, -1)
+                    if sharded:
+                        # Row blocks in vocabulary order; the tail shards of a padded
+                        # vocabulary are zeros, as `gen_spec` promises.
+                        off = 0
+                        for _, shard_name, rows, cols in sharded:
+                            piece = vals[off:off + rows, :cols]
+                            if piece.shape[0] < rows:
+                                pad = np.zeros((rows, piece.shape[1]), dtype=piece.dtype)
+                                pad[: piece.shape[0]] = piece
+                                piece = pad
+                            emit(shard_name, piece)
+                            off += rows
+                        continue
                     # The spec fixes each tensor's shape (e.g. a reduced test vocab), so
                     # trim the checkpoint tensor to it and drop everything else.
                     if name in spec_shapes:
@@ -128,13 +164,7 @@ def main():
                             padded[: vals.shape[0]] = vals
                             vals = padded
                         vals = vals[:rows, :cols]
-                    nb = name.encode("utf-8")
-                    rows, cols = vals.shape
-                    out.write(struct.pack("<H", len(nb)))
-                    out.write(nb)
-                    out.write(struct.pack("<II", rows, cols))
-                    out.write(vals.astype(np.int8).tobytes())
-                    count += 1
+                    emit(name, vals)
             finally:
                 f.close()
         out.seek(0)

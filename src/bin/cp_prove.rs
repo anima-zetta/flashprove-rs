@@ -84,19 +84,77 @@ fn main() {
         .head_token()
         .unwrap_or_else(|| panic!("trace has no head token"));
 
-    let head_max = {
-        let logits = trace
-            .cell(&args.head_cell)
-            .unwrap_or_else(|e| panic!("trace cell {}: {e}", args.head_cell));
-        logits.values[(logits.rows - 1) * logits.cols + head_token]
+    // The final logits: one cell, or one per vocabulary shard (`spec.head`). The argmax is
+    // over the shards concatenated in this order, so the global max is the largest of
+    // their last-row maxima.
+    let head_cells: Vec<String> = if spec.head.is_empty() {
+        vec![args.head_cell.clone()]
+    } else {
+        spec.head.clone()
+    };
+    let head_cols: Vec<usize> = head_cells
+        .iter()
+        .map(|c| {
+            let (_, cols) = trace
+                .shape(c)
+                .unwrap_or_else(|| panic!("trace has no head cell `{c}`"));
+            cols
+        })
+        .collect();
+    if head_token >= head_cols.iter().sum::<usize>() {
+        panic!(
+            "head token {head_token} is outside the {} logits columns",
+            head_cols.iter().sum::<usize>()
+        );
+    }
+    // A causal model's next-token prediction is read off the last *prompt* position, so
+    // that is the row the head claim covers (`python/run_integer.py` records its argmax
+    // as the trace's head token).
+    let output_pos = x.len().saturating_sub(1);
+    let head_max = head_cells
+        .iter()
+        .map(|c| {
+            let logits = trace
+                .cell(c)
+                .unwrap_or_else(|e| panic!("trace cell {c}: {e}"));
+            logits.values[output_pos * logits.cols..(output_pos + 1) * logits.cols]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(i64::MIN)
+        })
+        .max()
+        .unwrap_or(i64::MIN);
+    // Which shard holds the token's column, and where in it.
+    let head_specs = |segment: &[String]| -> Vec<HeadSpec> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for (c, cols) in head_cells.iter().zip(&head_cols) {
+            let local = head_token.checked_sub(offset).filter(|t| *t < *cols);
+            if segment.iter().any(|s| s == c) {
+                out.push(HeadSpec {
+                    logits: c.clone(),
+                    row: output_pos,
+                    token: local,
+                    max: head_max,
+                    cols: *cols,
+                });
+            }
+            offset += cols;
+        }
+        out
     };
     // The bounds scan a handful of cells; they are read one at a time.
     let bounds = LookupBounds::derive_with(&spec, |name| trace.cell(name).ok());
 
     // Split the op graph into segments and tie every cross-segment input back to the
     // segment that owns it (see `driver::link_schedule`).
-    let segment_cells =
-        flashprove::gkr::driver::plan_segments(&spec.ops, &spec.cells, args.segments);
+    let segment_cells = flashprove::gkr::driver::plan_segments_split(
+        &spec.ops,
+        &spec.cells,
+        args.segments,
+        &head_cells,
+    );
     let per_segment =
         ops_per_segment(&spec.ops, &segment_cells).unwrap_or_else(|e| panic!("{e:?}"));
     let links = flashprove::gkr::driver::link_schedule(&segment_cells, &per_segment);
@@ -108,10 +166,23 @@ fn main() {
     };
     let openings = flashprove::gkr::driver::link_openings(&links, segment_cells.len(), arity);
 
-    let head_segment = segment_cells
-        .iter()
-        .position(|cs| cs.iter().any(|c| c == &args.head_cell))
-        .unwrap_or(segment_cells.len() - 1);
+    // The segment that holds the token's own logits shard: the only one whose head claim
+    // pins `head_token` to `head_max`.
+    let head_segment = {
+        let mut offset = 0usize;
+        let mut owner = None;
+        for (c, cols) in head_cells.iter().zip(&head_cols) {
+            if head_token >= offset && head_token < offset + cols {
+                owner = Some(c.clone());
+            }
+            offset += cols;
+        }
+        let owner = owner.expect("head token inside the logits columns");
+        segment_cells
+            .iter()
+            .position(|cs| cs.iter().any(|c| c == &owner))
+            .unwrap_or(segment_cells.len() - 1)
+    };
     // Segments are proved independently: each opens its own transcript, its own
     // commitment and its own claims, and the only cross-segment ties are point openings
     // recorded inside both segments. So they can run concurrently, and the result is the
@@ -168,11 +239,7 @@ fn main() {
         .partition(|&s| oversized(s));
 
     let prove_one = |s: usize| -> (usize, SegmentBundle) {
-        let head = (s == head_segment).then(|| HeadSpec {
-            logits: args.head_cell.clone(),
-            token: head_token,
-            max: head_max,
-        });
+        let heads = head_specs(&segment_cells[s]);
         let read = |name: &str| {
             trace
                 .cell(name)
@@ -208,7 +275,7 @@ fn main() {
             &bounds,
             Params::default(),
             &window,
-            head.as_ref(),
+            &heads,
             &extra,
         )
         .unwrap_or_else(|e: DriverError| panic!("segment {s}: {e:?}"));
@@ -264,6 +331,7 @@ fn main() {
         bounds,
         head_token,
         head_max,
+        output_pos,
         head_segment,
     };
     common::save_bin(&args.out, &file);

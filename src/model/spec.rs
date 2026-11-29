@@ -146,4 +146,10 @@ pub struct ModelSpec {
     pub weights: Vec<WeightSpec>,
     pub ops: Vec<Op>,
     pub cells: Vec<String>,
+    /// The cells holding the final logits, in vocabulary order. The head proof runs one
+    /// claim per entry, so the vocabulary can be committed and proved in row shards: the
+    /// argmax is then "every shard is at most `head_max`, and the shard that owns
+    /// `head_token` is at `head_max` there". Empty means the single cell `logits`.
+    #[serde(default)]
+    pub head: Vec<String>,
 }

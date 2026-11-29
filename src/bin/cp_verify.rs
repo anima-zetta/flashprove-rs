@@ -55,10 +55,32 @@ fn main() -> ExitCode {
     });
     let file: ProvedModel = common::load_bin(&args.proof);
 
+    // The final logits: one cell, or one per vocabulary shard (`spec.head`). Every shard
+    // is the same width, so the vocabulary columns tile it.
+    let head_cells: Vec<String> = if spec.head.is_empty() {
+        vec![args.head_cell.clone()]
+    } else {
+        spec.head.clone()
+    };
+    let vocab_pad = spec.dims.vocab.next_power_of_two();
+    if vocab_pad % head_cells.len() != 0 {
+        println!("reject (logits shards do not tile the vocabulary)");
+        return ExitCode::FAILURE;
+    }
+    let shard_cols = vocab_pad / head_cells.len();
+    if file.head_token >= vocab_pad {
+        println!("reject (head token outside the vocabulary)");
+        return ExitCode::FAILURE;
+    }
 
     // Ops are assigned to segments by the spec's own split, so the verifier derives
     // the same schedule the prover used (including the cross-segment links).
-    let plan = flashprove::gkr::driver::plan_segments(&spec.ops, &spec.cells, args.segments);
+    let plan = flashprove::gkr::driver::plan_segments_split(
+        &spec.ops,
+        &spec.cells,
+        args.segments,
+        &head_cells,
+    );
     if plan.len() != file.segments.len() {
         println!("reject (segment count)");
         return ExitCode::FAILURE;
@@ -67,6 +89,50 @@ fn main() -> ExitCode {
         println!("reject (ops do not map to segments)");
         return ExitCode::FAILURE;
     };
+
+    // Every shard must be produced by exactly one segment: a shard the prover simply
+    // leaves out would remove a block of columns from the argmax.
+    for name in &head_cells {
+        let owners = plan
+            .iter()
+            .filter(|cs| cs.iter().any(|c| c == name))
+            .count();
+        if owners != 1 {
+            println!("reject (logits shard {name} appears in {owners} segments)");
+            return ExitCode::FAILURE;
+        }
+    }
+    let heads_for = |s: usize| -> Vec<HeadSpec> {
+        let mut out = Vec::new();
+        for (k, name) in head_cells.iter().enumerate() {
+            if !plan[s].iter().any(|c| c == name) {
+                continue;
+            }
+            let offset = k * shard_cols;
+            let local = file
+                .head_token
+                .checked_sub(offset)
+                .filter(|t| *t < shard_cols);
+            out.push(HeadSpec {
+                logits: name.clone(),
+                row: file.output_pos,
+                token: local,
+                max: file.head_max,
+                cols: shard_cols,
+            });
+        }
+        out
+    };
+    if head_cells.len()
+        != plan
+            .iter()
+            .flatten()
+            .filter(|c| head_cells.contains(c))
+            .count()
+    {
+        println!("reject (logits shards are not distinct cells)");
+        return ExitCode::FAILURE;
+    }
 
     // The segments are independent: each replays its own transcript against its own
     // commitment, and `verify_links` ties the cross-segment copies afterwards. So they
@@ -90,11 +156,7 @@ fn main() -> ExitCode {
         };
         let mut handles = Vec::with_capacity(file.segments.len());
         for (s, bundle) in file.segments.iter().enumerate() {
-            let head = (s == file.head_segment).then(|| HeadSpec {
-                logits: args.head_cell.clone(),
-                token: file.head_token,
-                max: file.head_max,
-            });
+            let heads = heads_for(s);
             let ops = &per_segment[s];
             let published = &published;
             let weights = &weights;
@@ -104,15 +166,7 @@ fn main() -> ExitCode {
             handles.push(scope.spawn(move || {
                 let t0 = std::time::Instant::now();
                 let this = verify_segment_with_head(
-                    ops,
-                    bundle,
-                    published,
-                    weights,
-                    dims,
-                    params,
-                    bounds,
-                    window,
-                    head.as_ref(),
+                    ops, bundle, published, weights, dims, params, bounds, window, &heads,
                 );
                 (s, this, t0.elapsed().as_secs_f64())
             }));

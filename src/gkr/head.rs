@@ -18,11 +18,10 @@ use crate::field::arith::bool_point;
 use crate::field::{Ext, Fp};
 use crate::gkr::logup::{claim_lookup2, verify_lookup2, Lookup2Cells, Lookup2SegmentProof};
 use crate::gkr::segment::{
-    claim_value_at_id, linear_finish, linear_verify, CellSegment, CellSegmentCommitment,
-    View,
+    claim_value_at_id, linear_finish, linear_verify, CellSegment, CellSegmentCommitment, View,
 };
-use crate::pcs::transcript::Transcript;
 use crate::pcs::linear_claim::{LinearClaimProof, LinearH};
+use crate::pcs::transcript::Transcript;
 use p3_field::PrimeCharacteristicRing;
 
 /// One random-point linear claim value.
@@ -35,7 +34,7 @@ pub struct HeadSegmentProof {
     pub logits: usize,
     pub row: usize,
     pub n: usize,
-    pub head_token: usize,
+    pub head_token: Option<usize>,
     pub head_max: i64,
     /// The lookup: `input = scores` (the row), `output = ones`.
     pub cells: Lookup2Cells,
@@ -46,8 +45,8 @@ pub struct HeadSegmentProof {
     pub b_scores: Lin,
     pub b_logits: Lin,
     pub b_count: Lin,
-    /// `scores(head_token)`.
-    pub tok_val: Ext,
+    /// `scores(head_token)`, when this cell holds that token's column.
+    pub tok_val: Option<Ext>,
     pub lookup: Lookup2SegmentProof,
 }
 
@@ -76,7 +75,7 @@ pub fn claim_head(
     seg: &mut CellSegment,
     cells: Lookup2Cells,
     ones: usize,
-    (logits, row, n, head_token, head_max): (usize, usize, usize, usize, i64),
+    (logits, row, n, head_token, head_max): (usize, usize, usize, Option<usize>, i64),
     (alpha, beta): (Fp, Fp),
     (table, big_n): (&[Fp], usize),
     tr: &mut Transcript,
@@ -100,19 +99,24 @@ pub fn claim_head(
     // `Σ_j ones[j] = n`.
     let b_count = seg.claim_linear_id(ones, 0, &LinearH::Ones { len: n }, tr);
 
-    // `scores[head_token]` is a plain point evaluation at a Boolean point.
-    let tok_point = bool_point(head_token, n.trailing_zeros() as usize)
-        .into_iter().collect::<Vec<_>>();
-    let tok_val = seg.claim_id(cells.input, &[0], &tok_point)[0];
-    assert_eq!(
-        tok_val,
-        Ext::from(if head_max < 0 {
-            -Fp::new(head_max.unsigned_abs())
-        } else {
-            Fp::new(head_max as u64)
-        }),
-        "head_max must be the score at the bound token"
-    );
+    // `scores[head_token]` is a plain point evaluation at a Boolean point — only for the
+    // shard that owns that column; the other shards are bounded by `head_max` alone.
+    let tok_val = head_token.map(|tok| {
+        let tok_point = bool_point(tok, n.trailing_zeros() as usize)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let tok_val = seg.claim_id(cells.input, &[0], &tok_point)[0];
+        assert_eq!(
+            tok_val,
+            Ext::from(if head_max < 0 {
+                -Fp::new(head_max.unsigned_abs())
+            } else {
+                Fp::new(head_max as u64)
+            }),
+            "head_max must be the score at the bound token"
+        );
+        tok_val
+    });
 
     let lookup = claim_lookup2(seg, cells, (alpha, beta), table, (n, big_n), tr);
 
@@ -140,7 +144,7 @@ pub fn verify_head(
     commitment: &CellSegmentCommitment,
     claims: &crate::gkr::segment::Claims<'_>,
     proof: &HeadSegmentProof,
-    (logits, row, n, head_token): (usize, usize, usize, usize),
+    (logits, row, n, head_token): (usize, usize, usize, Option<usize>),
     (table, big_n): (&[Fp], usize),
     tr: &mut Transcript,
 ) -> bool {
@@ -200,15 +204,16 @@ pub fn verify_head(
     }
 
     // `scores(head_token) = head_max`, which fixes the table the verifier rebuilt.
-    let tok_point = bool_point(head_token, bits)
-        .into_iter().collect::<Vec<_>>();
-    let expected = Ext::from(if proof.head_max < 0 {
-        -Fp::new(proof.head_max.unsigned_abs())
-    } else {
-        Fp::new(proof.head_max as u64)
-    });
-    if claim_value_at_id(commitment, claims, cells.input, &tok_point) != Some(expected) {
-        return false;
+    if let Some(tok) = head_token {
+        let tok_point = bool_point(tok, bits).into_iter().collect::<Vec<_>>();
+        let expected = Ext::from(if proof.head_max < 0 {
+            -Fp::new(proof.head_max.unsigned_abs())
+        } else {
+            Fp::new(proof.head_max as u64)
+        });
+        if claim_value_at_id(commitment, claims, cells.input, &tok_point) != Some(expected) {
+            return false;
+        }
     }
 
     verify_lookup2(commitment, claims, &proof.lookup, table, (n, big_n), tr)
@@ -216,8 +221,8 @@ pub fn verify_head(
 
 #[cfg(test)]
 mod tests {
-    use crate::gkr::segment::Claims;
     use super::*;
+    use crate::gkr::segment::Claims;
     use crate::gkr::segment::{verify, SegmentCells};
     use crate::pcs::transcript::new_challenger;
     use crate::pcs::whir_stacked::Params;
@@ -248,9 +253,8 @@ mod tests {
         let ft_d = big_n.next_power_of_two();
         assert_eq!(table.len(), ft_d);
 
-        let fp_of = |x: i64| {
-            alpha + beta * fp(x) + beta * beta * fp(if head_max - x >= 0 { 1 } else { 0 })
-        };
+        let fp_of =
+            |x: i64| alpha + beta * fp(x) + beta * beta * fp(if head_max - x >= 0 { 1 } else { 0 });
         let fpv: Vec<Fp> = scores.iter().map(|&x| fp_of(x)).collect();
         let mut counts = vec![0usize; big_n];
         for &x in &scores {
@@ -267,7 +271,12 @@ mod tests {
         let diff_q: Vec<Fp> = fpv.iter().map(|&v| v.inverse()).collect();
 
         let mut cells = SegmentCells::new();
-        cells.cell_fp("logits", rows * n, 1, logits_vals.iter().map(|&z| fp(z)).collect());
+        cells.cell_fp(
+            "logits",
+            rows * n,
+            1,
+            logits_vals.iter().map(|&z| fp(z)).collect(),
+        );
         cells.cell_fp("scores", n, 1, scores.iter().map(|&z| fp(z)).collect());
         cells.cell_fp("ones", n, 1, ones.iter().map(|&z| fp(z)).collect());
         cells.cell_fp("fp", n, 1, fpv.clone());
@@ -293,20 +302,25 @@ mod tests {
             &mut seg,
             lc,
             on,
-            (lg, row, n, token, head_max),
+            (lg, row, n, Some(token), head_max),
             (alpha, beta),
             (&table, big_n),
             &mut tr,
         );
         let claims = seg.claims().to_vec();
         let wproof = seg.prove(&mut new_challenger());
-        assert!(verify(&com, &Claims::new(&claims), &wproof, &mut new_challenger()));
+        assert!(verify(
+            &com,
+            &Claims::new(&claims),
+            &wproof,
+            &mut new_challenger()
+        ));
         let mut vtr = Transcript::new(&new_challenger());
         assert!(verify_head(
             &com,
             &Claims::new(&claims),
             &proof,
-            (lg, row, n, token),
+            (lg, row, n, Some(token)),
             (&table, big_n),
             &mut vtr
         ));
@@ -314,16 +328,15 @@ mod tests {
         // A token whose score is not the maximum is rejected: the point value is
         // not `head_max`.
         let mut vtr = Transcript::new(&new_challenger());
-        let mut bad = HeadSegmentProof {
-            head_token: 0,
+        let bad = HeadSegmentProof {
+            head_token: Some(0),
             ..proof.clone()
         };
-        bad.head_token = 0;
         assert!(!verify_head(
             &com,
             &Claims::new(&claims),
             &bad,
-            (lg, row, n, 0),
+            (lg, row, n, Some(0)),
             (&table, big_n),
             &mut vtr
         ));
