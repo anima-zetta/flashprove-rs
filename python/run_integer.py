@@ -29,7 +29,29 @@ def round_half_away(x):
 
 
 # Fixed-point bits for the quantized reciprocal (matches `src/spec.rs::RECIP_Q`).
-RECIP_Q = 14
+RECIP_Q = 20
+# The softmax exponent is a lookup table over the *difference* of two scores, in units of
+# 2^-EXP_SHIFT nats. 4096 units per nat, down to -20 nats: attention differences beyond
+# that are numerically zero anyway, and a one-nat domain (the old table) clipped almost
+# every real difference into the same value, which flattened the distribution.
+# Fractional bits of the activation stream. Every op is rescaled so that its output is
+# again in Q(ACT_Q): a matmul's shift comes from its own weight scale (see gen_spec), the
+# expert product shifts by ACT_Q, and a residual add shifts by 0. Without a single Q the
+# per-role shifts are each off by a power of two and any add mixes mismatched magnitudes.
+# Fractional bits of the residual stream. `embed` and every `norm` lift their output
+# to this Q, and each `matmul` shift is `-log2(weight scale)`, which preserves it.
+Q_STREAM = 12
+# q and k live `QK_RED` bits lower so that `q·k` stays small enough to be a committed
+# cell; the score's public multiplier absorbs the difference.
+QK_RED = 4
+ACT_Q = Q_STREAM
+
+# The silu table's domain: `±2^20` covers gates at any Q the stream is lifted to, at
+# 16 MB of table. The prover derives its own from the trace, so only this one is fixed.
+SILU_LO = -(1 << 20)
+
+EXP_SHIFT = 12
+EXP_LO = -20 * (1 << EXP_SHIFT)
 
 # Bits every committed cell is calibrated to (see `python/calibrate.py`).
 SHIFT_TARGET = 11
@@ -44,6 +66,8 @@ def exp_f64(x):
 
 
 def requant(x, k):
+    if k <= 0:
+        raise ValueError(f"requant needs a positive shift, got {k}")
     half = 1 << (k - 1)
     return np.where(x >= 0, (x + half) >> k, -(((-x) + half) >> k)).astype(np.int64)
 
@@ -98,31 +122,34 @@ def _init_tables():
     global _silu, _exp
     if _silu.size > 0:
         return
-    lo = -(1 << 15)
-    # silu over the clamped domain [-2^15, 2^15 - 1].
-    xs = np.arange(lo, (1 << 15), dtype=np.int64)
-    _silu = np.array(
-        [round_half_away_scalar(float(v) / (1.0 + exp_f64(-float(v)))) for v in xs],
-        dtype=np.int64,
-    )
-    # exp_q15 over the clamped domain [-2^15, 0].
-    xe = np.arange(lo, 1, dtype=np.int64)
+    # silu over the clamped domain [SILU_LO, -SILU_LO). The domain has to hold the gate
+    # projections at whatever Q the stream runs at: at Q(Q_STREAM) a gate of 0.4 is
+    # `0.4 * 2^Q`, which overflows a `±2^15` table as soon as the stream is lifted. The
+    # prover's table is rebuilt from the trace's own range (see `LookupBounds`), so only
+    # this one is fixed.
+    xs = np.arange(SILU_LO, -SILU_LO, dtype=np.float64)
+    with np.errstate(over="ignore"):
+        sv = xs / (1.0 + np.exp(-xs))
+    _silu = (np.sign(sv) * np.floor(np.abs(sv) + 0.5)).astype(np.int64)
+    # exp over the clamped domain [EXP_LO, 0], one entry per unit of 2^-EXP_SHIFT nats.
+    xe = np.arange(EXP_LO, 1, dtype=np.int64)
     _exp = np.array(
-        [round_half_away_scalar(math.exp(float(v)) * 32768.0) for v in xe],
+        [round_half_away_scalar(math.exp(float(v) / (1 << EXP_SHIFT)) * (1 << EXP_SHIFT))
+         for v in xe],
         dtype=np.int64,
     )
 
 
 def silu(x):
     _init_tables()
-    xc = np.clip(x, -(1 << 15), (1 << 15) - 1).astype(np.int64)
-    return _silu[xc + (1 << 15)]
+    xc = np.clip(x, SILU_LO, -SILU_LO - 1).astype(np.int64)
+    return _silu[xc - SILU_LO]
 
 
 def exp_q15(x):
     _init_tables()
-    xc = np.clip(x, -(1 << 15), 0).astype(np.int64)
-    return _exp[xc + (1 << 15)]
+    xc = np.clip(x, EXP_LO, 0).astype(np.int64)
+    return _exp[xc - EXP_LO]
 
 
 _rope_cache = {}
@@ -146,7 +173,7 @@ def rope_tables(L, d, theta):
     return C, S
 
 
-def rmsnorm(x, gamma, eps):
+def rmsnorm(x, gamma, eps, q_shift=0):
     gamma = np.asarray(gamma, dtype=np.int64).reshape(-1)
     d = x.shape[-1]
     flat = x.reshape(-1, d)
@@ -159,7 +186,8 @@ def rmsnorm(x, gamma, eps):
             sum_sq += int(v) * int(v)
         mean_sq = sum_sq / d
         inv_q = round_half_away_scalar((1 << RECIP_Q) / math.sqrt(mean_sq + eps))
-        out[b] = requant(row.astype(np.int64) * gamma * inv_q, RECIP_Q)
+        # `q_shift` puts the output back in the stream's fixed-point Q (the gamma scale).
+        out[b] = requant(row.astype(np.int64) * gamma * inv_q, RECIP_Q - int(q_shift))
     return out.reshape(x.shape)
 
 
@@ -213,9 +241,15 @@ def run(spec, weights, window, output_pos=None, stats=None) -> dict:
         role = op_role(op)
         if kind == "embed":
             t = weights[op["weight"]]  # [V, hidden]
-            env[op["output"]] = t[window].astype(np.int64)
+            # The table holds integers at the weight's own scale: `q_shift` lifts (or, when
+            # negative, lowers) it to Q(Q_STREAM), so the residual stream starts in the same
+            # fixed-point format as every later op.
+            qs = int(op.get("q_shift", 0))
+            raw = t[window].astype(np.int64)
+            env[op["output"]] = raw << qs if qs >= 0 else raw >> -qs
         elif kind == "norm":
-            env[op["output"]] = rmsnorm(get(op["input"]), weights[op["weight"]], op["eps"])
+            env[op["output"]] = rmsnorm(get(op["input"]), weights[op["weight"]], op["eps"],
+                                        int(op.get("q_shift", 0)))
         elif kind == "matmul":
             x = get(op["input"])
             w = weights[op["weight"]]  # [out, in] int8
@@ -228,13 +262,17 @@ def run(spec, weights, window, output_pos=None, stats=None) -> dict:
             v = get(op["input"]).astype(np.int64)  # [L, H, d] (or [L, d])
             L, d = v.shape[0], v.shape[-1]
             C, S = rope_tables(L, d, op["theta"])
-            ve = v[..., 0::2]
-            vo = v[..., 1::2]
+            # OLMoE / LLaMA pairing (`rotate_half`): element i rotates with element
+            # i + d/2, not with its neighbour. The frequencies in `rope_tables` are the
+            # HF ones (2j/d), so this is the only convention that matches the checkpoint.
+            half = d // 2
+            x1 = v[..., :half]
+            x2 = v[..., half:]
             c = C[:, None, :] if v.ndim == 3 else C
             s = S[:, None, :] if v.ndim == 3 else S
             out = np.empty(v.shape, dtype=np.int64)
-            out[..., 0::2] = requant(ve * c - vo * s, 15)
-            out[..., 1::2] = requant(ve * s + vo * c, 15)
+            out[..., :half] = requant(x1 * c - x2 * s, 15)
+            out[..., half:] = requant(x1 * s + x2 * c, 15)
             env[op["output"]] = out
         elif kind == "reshape":
             x = get(op["input"])
@@ -250,21 +288,26 @@ def run(spec, weights, window, output_pos=None, stats=None) -> dict:
             q = get(op["q"])  # [L, H, d]
             k = get(op["k"])
             dot = np.einsum("lhd,thd->lht", q.astype(np.float64), k.astype(np.float64))
-            shift = int(op.get("shift", RECIP_Q))
-            inv_q = round_half_away_scalar((1 << shift) / op["scale"])
-            prod = np.round(dot).astype(np.int64) * inv_q
+            # One step of the integer dot is `sq * sk` real units (the QK-norm weights'
+            # scales), so the real score is dot * sq * sk / sqrt(head_dim). Emit it in
+            # Q(EXP_SHIFT) nats: the unit the public exp table is defined in.
+            if not op.get("dot_mul"):
+                raise ValueError("scores needs `dot_mul`/`dot_shift` from gen_spec")
+            # Public multiplier: `score = dot * mul >> shift`, in units of
+            # 2^-EXP_SHIFT nats — the unit the exponent table is defined in.
+            # `rq` tolerates the identity shift (`dot_pre == 0`).
+            dot_s = rq(np.round(dot).astype(np.int64), int(op.get("dot_pre", 0)))
+            prod = dot_s * int(op["dot_mul"])
             note(role, prod)
-            m = float(np.abs(dot).max()) if dot.size else 1.0
-            safe = math.floor(math.log2((1 << 29) * op["scale"] / max(m, 1.0)))
-            safe = max(1, min(RECIP_Q, safe))
-            stats[role] = min(stats.get(role, RECIP_Q), safe)
-            env[op["output"]] = rq(prod, shift)
+            env[op["output"]] = requant(prod, int(op["dot_shift"]))
+            stats["scores.dot"] = max(stats.get("scores.dot", 0.0),
+                                      float(np.abs(dot).max()) if dot.size else 0.0)
         elif kind == "causal_softmax":
             s = get(op["input"]).astype(np.int64)  # [L, H, L]
             L = s.shape[0]
             runmax: np.ndarray = np.maximum.accumulate(s, axis=-1)  # running max over t
             m = runmax[np.arange(L), :, np.arange(L)]  # [L, H]: max over t <= li
-            diff = np.clip(s - m[..., None], -(1 << 15), 0)
+            diff = np.clip(s - m[..., None], EXP_LO, 0)
             exps = exp_q15(diff)  # [L, H, L]
             mask = np.tril(np.ones((L, L), dtype=bool))
             exps = np.where(mask[:, None, :], exps, 0)
@@ -305,6 +348,17 @@ def run(spec, weights, window, output_pos=None, stats=None) -> dict:
             np.put_along_axis(choice, top, 1, axis=-1)
             env[op["output"]] = s
             env[op["choice"]] = choice
+            if op.get("weights"):
+                # The router softmax over the whole expert axis (`l = experts-1`), in the
+                # same convention `causal_softmax` uses: probabilities at Q(RECIP_Q).
+                m = np.max(np.take_along_axis(s, top, axis=-1), axis=-1, keepdims=True)
+                d = s - m
+                e = exp_q15(d)
+                total = e.sum(axis=-1, keepdims=True)
+                inv = np.where(total > 0,
+                               np.round((1 << (RECIP_Q + 15))
+                                        / np.maximum(total, 1)).astype(np.int64), 0)
+                env[op["weights"]] = requant(e * inv, RECIP_Q)
         elif kind == "gather":
             # The rows of `input` where this expert is selected, in increasing order.
             ch = get(op["choice"])  # [L, E]
@@ -321,8 +375,10 @@ def run(spec, weights, window, output_pos=None, stats=None) -> dict:
             env[op["output"]] = out
             selections[op["output"]] = [int(r) for r in rows]
         elif kind == "moe_combine":
-            # out[p] = sum over the experts whose gathered row p came from position p.
+            # out[p] = sum over the experts whose gathered row p came from position p,
+            # each expert's row scaled by that token's routing weight (Q14).
             ch = get(op["choice"])
+            wts = get(op["weights"]) if op.get("weights") else None
             terms = [get(t) for t in op["terms"]]
             acc = np.zeros((ch.shape[0], terms[0].shape[1]), dtype=np.int64)
             for e, term in enumerate(terms):
@@ -330,7 +386,11 @@ def run(spec, weights, window, output_pos=None, stats=None) -> dict:
                 if rows.size:
                     # The gathered cell is padded to a power of two; only the real rows
                     # belong to positions.
-                    acc[rows] += term[: rows.size]
+                    if wts is None:
+                        acc[rows] += term[: rows.size]
+                    else:
+                        # The router weights are Q15 (see `top_k`): sum at that scale.
+                        acc[rows] += requant(term[: rows.size] * wts[rows, e][:, None], 15)
             env[op["output"]] = acc
         elif kind == "weighted_sum":
             ch = get(op["choice"])  # [L, E]

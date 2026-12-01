@@ -54,6 +54,10 @@ pub enum SegmentOpProof {
     MoeCombine {
         selections: Vec<crate::gkr::segment::SelectionSegmentProof>,
         combine: crate::gkr::segment::ScatterAddSegmentProof,
+        /// Per expert, when the op weights its terms: the broadcast weights cell, the
+        /// product claim, and the two linear claims that tie the broadcast cell to the
+        /// committed weights.
+        weighted: Vec<WeightedExpert>,
     },
     /// A shifted `mul`: the raw product `y = a·b` plus `out = requant(y, shift)`.
     MulRq {
@@ -91,6 +95,10 @@ pub enum SegmentOpProof {
         cells: crate::gkr::selection::TopKCells,
         rows: Vec<crate::gkr::selection::TopKRowProof>,
         lookup: crate::gkr::logup::Lookup2SegmentProof,
+        /// The routing weights, when the op proves them: a full-row softmax per token,
+        /// so the same claim the attention softmax uses applies (the top-k always
+        /// contains the row max).
+        weights: Option<WeightSoftmaxProof>,
     },
     /// One proof per (position, head) of the weighted sum over `v`.
     WeightedV(Vec<crate::gkr::attention::WeightedVSegmentProof>),
@@ -809,8 +817,14 @@ fn op_inputs(op: &Op) -> Vec<&str> {
         | Op::Norm { input, .. }
         | Op::Rope { input, .. } => vec![input.as_str()],
         Op::Gather { input, choice, .. } => vec![input.as_str(), choice.as_str()],
-        Op::MoeCombine { choice, terms, .. } => std::iter::once(choice.as_str())
+        Op::MoeCombine {
+            choice,
+            terms,
+            weights,
+            ..
+        } => std::iter::once(choice.as_str())
             .chain(terms.iter().map(|s| s.as_str()))
+            .chain(weights.iter().map(|s| s.as_str()))
             .collect(),
         Op::Scores { q, k, .. } => vec![q.as_str(), k.as_str()],
         Op::WeightedV { weights, v, .. } => vec![weights.as_str(), v.as_str()],
@@ -1196,6 +1210,7 @@ pub fn prove_segment_full(
                 choice,
                 terms,
                 output,
+                weights,
             } => {
                 let Some((rows, experts)) = plan.logical(choice) else {
                     return Err(DriverError::UnknownCell(choice.clone()));
@@ -1223,7 +1238,59 @@ pub fn prove_segment_full(
                     }
                     idxs.push(idx);
                 }
-                planned.push(Some(PlannedOp::MoeCombine { idxs }));
+                // With routing weights, each expert's rows are scaled by its token's
+                // share first: one planned broadcast cell, one existing `mul` claim per
+                // expert, and the same scatter-add over the products.
+                let mut products: Vec<(String, crate::gkr::plan::RequantNames)> = Vec::new();
+                if let Some(wname) = weights {
+                    let Some((wrows, wexperts)) = plan.logical(wname) else {
+                        return Err(DriverError::UnknownCell(wname.clone()));
+                    };
+                    if wexperts != experts || wrows != rows {
+                        return Err(DriverError::ShapeMismatch(format!(
+                            "{wname}: {wrows} x {wexperts}, expected {rows} x {experts}"
+                        )));
+                    }
+                    let wv = plan.values(wname).to_vec();
+                    for (e, idx) in idxs.iter().enumerate() {
+                        let Some((trows, _)) = plan.logical(&terms[e]) else {
+                            return Err(DriverError::UnknownCell(terms[e].clone()));
+                        };
+                        let tv = plan.values(&terms[e]).to_vec();
+                        let mut bcast = Vec::with_capacity(trows * cols);
+                        let mut raw = Vec::with_capacity(trows * cols);
+                        let mut prod = Vec::with_capacity(trows * cols);
+                        for r in 0..trows {
+                            let w = if r < idx.len() {
+                                wv[idx[r] * experts + e]
+                            } else {
+                                0
+                            };
+                            for c in 0..cols {
+                                let v = tv[r * cols + c];
+                                bcast.push(w);
+                                raw.push(w * v);
+                                prod.push(crate::model::spec::requant(w * v, ROUTER_W_Q));
+                            }
+                        }
+                        // Flat one-column cells, the storage the trace uses: the `mul`
+                        // claim compares arities, and a gathered trace cell is flat. The
+                        // `mul` is claimed on the *raw* product; the requant then produces
+                        // the weighted term the combine sums.
+                        plan.add_logical(&format!("__moe.{i}.w{e}"), trows, cols, bcast);
+                        plan.add_logical(&format!("__moe.{i}.r{e}"), trows, cols, raw);
+                        plan.add_logical(&format!("__moe.{i}.p{e}"), trows, cols, prod);
+                        let rqn = plan.requant(
+                            &format!("__moe.{i}.rq{e}"),
+                            &format!("__moe.{i}.r{e}"),
+                            &format!("__moe.{i}.p{e}"),
+                            ROUTER_W_Q as usize,
+                            digits,
+                        );
+                        products.push((format!("__moe.{i}.p{e}"), rqn));
+                    }
+                }
+                planned.push(Some(PlannedOp::MoeCombine { idxs, products }));
             }
             Op::WeightedSum { .. } => planned.push(Some(PlannedOp::WeightedSum)),
             Op::Scores {
@@ -1232,6 +1299,9 @@ pub fn prove_segment_full(
                 output,
                 scale,
                 shift,
+                dot_mul,
+                dot_shift,
+                dot_pre,
             } => {
                 let (h, d) = (dims.heads, dims.head_dim);
                 let Some((lq, hd)) = plan.logical(q) else {
@@ -1240,8 +1310,19 @@ pub fn prove_segment_full(
                 if hd != h * d {
                     return Err(DriverError::UnknownCell(q.clone()));
                 }
-                let q_shift = shift.unwrap_or(crate::model::spec::RECIP_Q);
-                let inv_q = ((1i64 << q_shift) as f64 / *scale).round() as i64;
+                let (inv_q, q_shift) = if *dot_mul != 0 {
+                    assert!(
+                        *dot_pre == 0,
+                        "scores: dot_pre {} is not wired yet (it needs its own requant \
+                         claim in `ScoresSegmentProof`); it is only needed above \
+                         Q_STREAM = 16, where the dot outgrows a committed cell",
+                        dot_pre
+                    );
+                    (*dot_mul as i64, *dot_shift)
+                } else {
+                    let sh = shift.unwrap_or(crate::model::spec::RECIP_Q);
+                    (((1i64 << sh) as f64 / *scale).round() as i64, sh)
+                };
 
                 let qs = plan.values(q).to_vec();
                 let ks = plan.values(k).to_vec();
@@ -1333,7 +1414,12 @@ pub fn prove_segment_full(
                 }
                 planned.push(Some(PlannedOp::WeightedV(per_head)));
             }
-            Op::Norm { input, weight, .. } => {
+            Op::Norm {
+                input,
+                weight,
+                q_shift,
+                ..
+            } => {
                 let Some((rows, hidden)) = plan.logical(input) else {
                     return Err(DriverError::UnknownCell(input.clone()));
                 };
@@ -1347,7 +1433,7 @@ pub fn prove_segment_full(
                 let gamma: Vec<i64> = w.values.iter().map(|&v| v as i64).collect();
                 plan.add(&format!("__norm.gamma.{i}"), hidden, 1, gamma.clone());
                 let xs = plan.values(input).to_vec();
-                let k = crate::model::spec::RECIP_Q as usize;
+                let k = (crate::model::spec::RECIP_Q as i32 - *q_shift).max(0) as usize;
                 let mut rqs = Vec::with_capacity(rows);
                 for row in 0..rows {
                     let xr: Vec<i64> = xs[row * hidden..(row + 1) * hidden].to_vec();
@@ -1362,7 +1448,7 @@ pub fn prove_segment_full(
                     plan.add(&y_name, hidden, 1, y.clone());
                     let ob: Vec<i64> = y
                         .iter()
-                        .map(|&v| crate::model::spec::requant(v, crate::model::spec::RECIP_Q))
+                        .map(|&v| crate::model::spec::requant(v, k as u32))
                         .collect();
                     let ob_name = format!("__norm.{i}.{row}.ob");
                     plan.add(&ob_name, hidden, 1, ob);
@@ -1477,7 +1563,11 @@ pub fn prove_segment_full(
                 }));
             }
             Op::TopK {
-                input, choice, k, ..
+                input,
+                choice,
+                k,
+                weights,
+                ..
             } => {
                 let Some((rows, e)) = plan.logical(input) else {
                     return Err(DriverError::UnknownCell(input.clone()));
@@ -1515,12 +1605,85 @@ pub fn prove_segment_full(
                     &bounds.sign_table(alpha, beta),
                     bounds.sign_big_n(),
                 );
+                // The routing weights: one full-row softmax per token (`l = experts-1`),
+                // which is the same construction `causal_softmax` proves.
+                let softmax = match weights {
+                    None => None,
+                    Some(wname) => {
+                        let table = bounds.exp_table(alpha, beta);
+                        let big_n = bounds.exp_big_n();
+                        let max_tbl = crate::gkr::nonlinear::max_table(bounds.exp_lo, alpha, beta);
+                        let max_big = crate::gkr::nonlinear::max_big_n(bounds.exp_lo);
+                        let mut d_all = Vec::with_capacity(rows * e);
+                        let mut e_all = Vec::with_capacity(rows * e);
+                        let mut over_all = Vec::with_capacity(rows * e);
+                        let mut y_all = Vec::with_capacity(rows * e);
+                        let mut per_row = Vec::with_capacity(rows);
+                        for row in 0..rows {
+                            let base = row * e;
+                            let m = (0..e).map(|i| xs[base + i]).max().unwrap_or(0);
+                            let tstar = (0..e).find(|&i| xs[base + i] == m).unwrap_or(0);
+                            let mut d = vec![0i64; e];
+                            let mut ex = vec![0i64; e];
+                            let mut ov = vec![0i64; e];
+                            for i in 0..e {
+                                d[i] = xs[base + i] - m;
+                                ex[i] = crate::model::spec::exp_q15(d[i]);
+                                ov[i] = if d[i] > 0 { 1 } else { 0 };
+                            }
+                            let s_sum: i64 = ex.iter().sum();
+                            let inv_q = crate::gkr::nonlinear::softmax_inv_q(s_sum, rec_q);
+                            let y: Vec<i64> = ex.iter().map(|&v| v * inv_q).collect();
+                            d_all.extend(d);
+                            e_all.extend(ex);
+                            over_all.extend(ov);
+                            y_all.extend(y);
+                            per_row.push(SoftmaxPlan { m, tstar });
+                        }
+                        let sp = format!("{pre}.sm");
+                        plan.add(&format!("{sp}.d"), rows * e, 1, d_all);
+                        plan.add(&format!("{sp}.e"), rows * e, 1, e_all);
+                        plan.add(&format!("{sp}.over"), rows * e, 1, over_all);
+                        plan.add(&format!("{sp}.y"), rows * e, 1, y_all);
+                        let requant = plan.requant(
+                            &format!("{sp}.rq"),
+                            &format!("{sp}.y"),
+                            wname,
+                            crate::model::spec::RECIP_Q as usize,
+                            digits,
+                        );
+                        let lookup = plan.lookup2(
+                            &format!("{sp}.lk"),
+                            &format!("{sp}.d"),
+                            &format!("{sp}.e"),
+                            (alpha, beta),
+                            &table,
+                            big_n,
+                        );
+                        let over_lookup = plan.lookup2(
+                            &format!("{sp}.olk"),
+                            &format!("{sp}.d"),
+                            &format!("{sp}.over"),
+                            (alpha, beta),
+                            &max_tbl,
+                            max_big,
+                        );
+                        Some(WeightSoftmaxPlan {
+                            prefix: sp,
+                            rows_plan: per_row,
+                            lookup,
+                            over_lookup,
+                            requant,
+                        })
+                    }
+                };
                 planned.push(Some(PlannedOp::TopK(TopKPlan {
                     adj: format!("{pre}.adj"),
                     delta: format!("{pre}.delta"),
                     lookup,
                     tau,
                     tstar,
+                    softmax,
                 })));
             }
             Op::Rope {
@@ -1552,7 +1715,7 @@ pub fn prove_segment_full(
                     requant,
                 })));
             }
-            Op::Embed { weight, output } => {
+            Op::Embed { weight, output, .. } => {
                 let Some((l, hidden)) = plan.logical(output) else {
                     return Err(DriverError::UnknownCell(output.clone()));
                 };
@@ -1806,8 +1969,9 @@ pub fn prove_segment_full(
                     choice,
                     terms,
                     output,
+                    weights,
                 },
-                PlannedOp::MoeCombine { idxs },
+                PlannedOp::MoeCombine { idxs, products },
             ) => {
                 let cc = seg.id(choice);
                 let (rows, experts) = {
@@ -1822,16 +1986,57 @@ pub fn prove_segment_full(
                         &mut seg, cc, rows, experts, e, idx, &mut tr,
                     ));
                 }
-                let pairs: Vec<(usize, Vec<usize>)> = terms
-                    .iter()
-                    .zip(idxs.iter())
-                    .map(|(t, i)| (seg.id(t), i.clone()))
-                    .collect();
+                // Routing weights: tie each broadcast cell to the committed weights and
+                // claim the product with the expert's output.
+                let mut weighted = Vec::with_capacity(products.len());
+                if let Some(wname) = weights {
+                    let cw = seg.id(wname);
+                    for (e, (prod_name, rqn)) in products.iter().enumerate() {
+                        let bcast = seg.id(&format!("__moe.{i}.w{e}"));
+                        let raw = seg.id(&format!("__moe.{i}.r{e}"));
+                        let term = seg.id(&terms[e]);
+                        let prod = seg.id(prod_name);
+                        let broadcast = crate::gkr::segment::claim_weight_broadcast(
+                            &mut seg, bcast, cw, e, experts, &idxs[e], cols, &mut tr,
+                        );
+                        let mul =
+                            crate::gkr::segment::claim_mul(&mut seg, (bcast, term, raw), &mut tr);
+                        let rq_cells = rqn.cells(&seg);
+                        let term_len = seg.cells_meta(term).logical_rows * cols;
+                        let requant = crate::gkr::requant::claim_requant(
+                            &mut seg,
+                            rq_cells,
+                            (term_len, ROUTER_W_Q as usize, rqn.dbytes),
+                            &mut tr,
+                        );
+                        weighted.push(WeightedExpert {
+                            term,
+                            prod,
+                            broadcast,
+                            mul,
+                            requant,
+                        });
+                    }
+                }
+                let pairs: Vec<(usize, Vec<usize>)> = if weighted.is_empty() {
+                    terms
+                        .iter()
+                        .zip(idxs.iter())
+                        .map(|(t, i)| (seg.id(t), i.clone()))
+                        .collect()
+                } else {
+                    weighted
+                        .iter()
+                        .enumerate()
+                        .map(|(e, w)| (w.prod, idxs[e].clone()))
+                        .collect()
+                };
                 let combine =
                     crate::gkr::segment::claim_scatter_add(&mut seg, co, &pairs, cols, &mut tr);
                 proofs.push(SegmentOpProof::MoeCombine {
                     selections,
                     combine,
+                    weighted,
                 });
             }
             (
@@ -1863,6 +2068,7 @@ pub fn prove_segment_full(
                     input,
                     weight,
                     output,
+                    q_shift,
                     ..
                 },
                 PlannedOp::Norm(rqs),
@@ -1899,7 +2105,7 @@ pub fn prove_segment_full(
                         (row, hidden),
                         (
                             hidden,
-                            crate::model::spec::RECIP_Q as usize,
+                            (crate::model::spec::RECIP_Q as i32 - *q_shift).max(0) as usize,
                             rqs[row].dbytes,
                         ),
                         (rec_q, eps),
@@ -1945,11 +2151,17 @@ pub fn prove_segment_full(
                     k,
                     output,
                     shift,
+                    dot_mul,
+                    dot_shift,
                     ..
                 },
                 PlannedOp::Scores(per_head),
             ) => {
-                let q_shift = shift.unwrap_or(crate::model::spec::RECIP_Q);
+                let q_shift = if *dot_mul != 0 {
+                    *dot_shift
+                } else {
+                    shift.unwrap_or(crate::model::spec::RECIP_Q)
+                };
                 let (cq, ck, co) = (seg.id(q), seg.id(k), seg.id(output));
                 let (h, d) = (dims.heads, dims.head_dim);
                 let lq = seg.cells_meta(cq).logical_rows;
@@ -2053,7 +2265,11 @@ pub fn prove_segment_full(
             }
             (
                 Op::TopK {
-                    input, choice, k, ..
+                    input,
+                    choice,
+                    k,
+                    weights,
+                    ..
                 },
                 PlannedOp::TopK(tp),
             ) => {
@@ -2087,10 +2303,71 @@ pub fn prove_segment_full(
                     (rows * e, bounds.sign_big_n()),
                     &mut tr,
                 );
+                let weights_proof = match tp.softmax {
+                    None => None,
+                    Some(sp) => {
+                        let ci = cs;
+                        let cw = seg.id(
+                            weights.as_ref().expect("the plan saw a weights cell"),
+                        );
+                        let cells = crate::gkr::nonlinear::SoftmaxRowCells {
+                            scores: ci,
+                            probs: cw,
+                            d: seg.id(&format!("{}.d", sp.prefix)),
+                            e: seg.id(&format!("{}.e", sp.prefix)),
+                            y: seg.id(&format!("{}.y", sp.prefix)),
+                            nrm: cw,
+                            over: seg.id(&format!("{}.over", sp.prefix)),
+                        };
+                        let rq_cells = sp.requant.cells(&seg);
+                        let rq = crate::gkr::requant::claim_requant(
+                            &mut seg,
+                            rq_cells,
+                            (rows * e, crate::model::spec::RECIP_Q as usize, sp.requant.dbytes),
+                            &mut tr,
+                        );
+                        let mut rows_proof = Vec::with_capacity(sp.rows_plan.len());
+                        for (row, pc) in sp.rows_plan.iter().enumerate() {
+                            rows_proof.push(crate::gkr::nonlinear::claim_softmax_row(
+                                &mut seg,
+                                cells.clone(),
+                                (row, e, e - 1),
+                                (pc.m, bounds.exp_lo, pc.tstar),
+                                &mut tr,
+                            ));
+                        }
+                        let lc = sp.lookup.cells(&seg);
+                        let lookup = crate::gkr::logup::claim_lookup2(
+                            &mut seg,
+                            lc,
+                            (alpha, beta),
+                            &bounds.exp_table(alpha, beta),
+                            (rows * e, bounds.exp_big_n()),
+                            &mut tr,
+                        );
+                        let olc = sp.over_lookup.cells(&seg);
+                        let over_lookup = crate::gkr::logup::claim_lookup2(
+                            &mut seg,
+                            olc,
+                            (alpha, beta),
+                            &crate::gkr::nonlinear::max_table(bounds.exp_lo, alpha, beta),
+                            (rows * e, crate::gkr::nonlinear::max_big_n(bounds.exp_lo)),
+                            &mut tr,
+                        );
+                        Some(WeightSoftmaxProof {
+                            cells,
+                            rows: rows_proof,
+                            lookup,
+                            over_lookup,
+                            requant: rq,
+                        })
+                    }
+                };
                 proofs.push(SegmentOpProof::TopK {
                     cells,
                     rows: row_proofs,
                     lookup,
+                    weights: weights_proof,
                 });
             }
             (
@@ -2121,7 +2398,14 @@ pub fn prove_segment_full(
                     &mut tr,
                 )));
             }
-            (Op::Embed { weight, output }, PlannedOp::Embed) => {
+            (
+                Op::Embed {
+                    weight,
+                    output,
+                    q_shift,
+                },
+                PlannedOp::Embed,
+            ) => {
                 let co = seg.id(output);
                 let (l, hidden) = {
                     let m = seg.cells_meta(co);
@@ -2139,6 +2423,7 @@ pub fn prove_segment_full(
                     wp,
                     0,
                     weight,
+                    *q_shift,
                     &mut tr,
                 );
                 proofs.push(SegmentOpProof::Embed(p));
@@ -2186,6 +2471,30 @@ pub fn prove_segment_full(
     })
 }
 
+/// The routing weights are Q15 (the softmax convention: `probs = e·2^15/Σe`), so the
+/// weighted expert product is `requant(w ⊙ down, 15)`.
+const ROUTER_W_Q: u32 = 15;
+
+/// What a `top_k`'s routing-weight softmax needed at plan time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WeightSoftmaxPlan {
+    prefix: String,
+    rows_plan: Vec<SoftmaxPlan>,
+    lookup: crate::gkr::plan::Lookup2Names,
+    over_lookup: crate::gkr::plan::Lookup2Names,
+    requant: crate::gkr::plan::RequantNames,
+}
+
+/// The routing-weight softmax's proof, one row claim per token plus the op-wide pieces.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WeightSoftmaxProof {
+    pub cells: crate::gkr::nonlinear::SoftmaxRowCells,
+    pub rows: Vec<crate::gkr::nonlinear::SoftmaxRowProof>,
+    pub lookup: crate::gkr::logup::Lookup2SegmentProof,
+    pub over_lookup: crate::gkr::logup::Lookup2SegmentProof,
+    pub requant: crate::gkr::requant::RequantSegmentProof,
+}
+
 /// What a `top_k` needed at plan time.
 struct TopKPlan {
     adj: String,
@@ -2193,10 +2502,12 @@ struct TopKPlan {
     lookup: crate::gkr::plan::Lookup2Names,
     tau: Vec<i64>,
     tstar: Vec<usize>,
+    softmax: Option<WeightSoftmaxPlan>,
 }
 
 /// What a softmax unit needed at plan time.
 #[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SoftmaxPlan {
     m: i64,
     tstar: usize,
@@ -2236,12 +2547,27 @@ enum PlannedOp {
     Gather {
         idx: Vec<usize>,
     },
-    /// The MoE combine: each expert's gathered rows.
+    /// The MoE combine: each expert's gathered rows, plus the weighted product cells
+    /// when the op scales by the routing weights.
     MoeCombine {
         idxs: Vec<Vec<usize>>,
+        /// `(weighted term cell, its requant)` per expert, when the op weights its terms.
+        products: Vec<(String, crate::gkr::plan::RequantNames)>,
     },
     /// No derived cells: the op is claimed directly from its trace cells.
     Plain,
+}
+
+/// One expert's routing-weight application: the broadcast cell tied to the committed
+/// weights, and the product with the expert's output.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WeightedExpert {
+    pub term: usize,
+    pub prod: usize,
+    pub broadcast: crate::gkr::segment::WeightBroadcastProof,
+    pub mul: crate::gkr::segment::MulSegmentProof,
+    /// The raw product's rounding to the term the combine sums.
+    pub requant: crate::gkr::requant::RequantSegmentProof,
 }
 
 /// What a `rope` needed at plan time.
@@ -2306,7 +2632,11 @@ pub fn verify_segment_with_head(
         .collect();
     let mut tr = Transcript::new(&new_challenger());
 
+    let trace_ops = std::env::var("FLASHPROVE_DBG").is_ok();
     for (i, (op, proof)) in ops.iter().zip(&bundle.segment.ops).enumerate() {
+        if trace_ops {
+            eprintln!("dbg: op {i} {}", op_name(op));
+        }
         match (op, proof) {
             (Op::Silu { input, output }, SegmentOpProof::Silu(p)) => {
                 let (Some(ci), Some(co)) = (
@@ -2579,10 +2909,12 @@ pub fn verify_segment_with_head(
                     choice,
                     terms,
                     output,
+                    weights,
                 },
                 SegmentOpProof::MoeCombine {
                     selections,
                     combine,
+                    weighted,
                 },
             ) => {
                 let (Some(cc), Some(co)) = (
@@ -2596,6 +2928,14 @@ pub fn verify_segment_with_head(
                     (m.logical_rows, m.logical_cols)
                 };
                 if selections.len() != experts || terms.len() != experts || combine.out != co {
+                    if std::env::var("FLASHPROVE_DBG").is_ok() {
+                        eprintln!(
+                            "dbg moe: entry check failed (sel {}, terms {}, out {co} vs {})",
+                            selections.len(),
+                            terms.len(),
+                            combine.out
+                        );
+                    }
                     return false;
                 }
                 // Each expert's row list must be bound to the choice, and the combine must
@@ -2605,13 +2945,23 @@ pub fn verify_segment_with_head(
                     .zip(terms.iter().zip(&combine.terms))
                     .enumerate()
                 {
+                    // With routing weights the combine sums the *products*, so the
+                    // term↔combine cross-check only applies to the unweighted case (the
+                    // weighted one is checked against the products above).
+                    let terms_match = if weights.is_some() {
+                        true
+                    } else {
+                        bundle.segment.commitment.cell(t).as_ref() == Some(ct) && &sel.idx == cidx
+                    };
                     if sel.choice != cc
                         || sel.expert != e
                         || sel.rows != rows
                         || sel.experts != experts
-                        || bundle.segment.commitment.cell(t).as_ref() != Some(ct)
-                        || &sel.idx != cidx
+                        || !terms_match
                     {
+                        if std::env::var("FLASHPROVE_DBG").is_ok() {
+                            eprintln!("dbg moe: selection {e} mismatch");
+                        }
                         return false;
                     }
                     if !crate::gkr::segment::verify_selection(
@@ -2623,12 +2973,121 @@ pub fn verify_segment_with_head(
                         return false;
                     }
                 }
+                // The routing weights, when the op used them: every expert's weighted
+                // output must be `broadcast(weights) * term`, and the combine must sum
+                // exactly those products.
+                let cols = bundle.segment.commitment.cells[co].logical_cols;
+                match weights {
+                    Some(wname) => {
+                        let Some(cw) = bundle.segment.commitment.cell(wname) else {
+                            return false;
+                        };
+                        if weighted.len() != experts {
+                            if std::env::var("FLASHPROVE_DBG").is_ok() {
+                                eprintln!(
+                                    "dbg moe: weighted {} vs experts {experts}",
+                                    weighted.len()
+                                );
+                            }
+                            return false;
+                        }
+                        for (e, w) in weighted.iter().enumerate() {
+                            let (Some(ct), Some(cp)) = (
+                                bundle.segment.commitment.cell(&terms[e]),
+                                bundle.segment.commitment.cells.get(w.prod).map(|_| w.prod),
+                            ) else {
+                                return false;
+                            };
+                            if w.term != ct || cp != w.prod {
+                                if std::env::var("FLASHPROVE_DBG").is_ok() {
+                                    eprintln!("dbg moe: term/prod id mismatch (expert {e})");
+                                }
+                                return false;
+                            }
+                            if !crate::gkr::segment::verify_weight_broadcast(
+                                &bundle.segment.commitment,
+                                &claims,
+                                &w.broadcast,
+                                experts,
+                                cols,
+                                &mut tr,
+                            ) {
+                                if std::env::var("FLASHPROVE_DBG").is_ok() {
+                                    eprintln!("dbg moe: broadcast failed (expert {e})");
+                                }
+                                return false;
+                            }
+                            if w.broadcast.weights != cw || w.broadcast.expert != e {
+                                if std::env::var("FLASHPROVE_DBG").is_ok() {
+                                    eprintln!("dbg moe: weights cell/expert mismatch (expert {e})");
+                                }
+                                return false;
+                            }
+                            if !crate::gkr::segment::verify_mul(
+                                &bundle.segment.commitment,
+                                &claims,
+                                &w.mul,
+                                &mut tr,
+                            ) {
+                                if std::env::var("FLASHPROVE_DBG").is_ok() {
+                                    eprintln!("dbg moe: mul failed (expert {e})");
+                                }
+                                return false;
+                            }
+                            let term_len =
+                                bundle.segment.commitment.cells[ct].logical_rows * cols;
+                            if !crate::gkr::requant::verify_requant(
+                                &bundle.segment.commitment,
+                                &claims,
+                                &w.requant,
+                                (term_len, ROUTER_W_Q as usize, digits),
+                                &mut tr,
+                            ) {
+                                if std::env::var("FLASHPROVE_DBG").is_ok() {
+                                    eprintln!("dbg moe: requant failed (expert {e})");
+                                }
+                                return false;
+                            }
+                            if &w.broadcast.idx != &selections[e].idx {
+                                if std::env::var("FLASHPROVE_DBG").is_ok() {
+                                    eprintln!("dbg moe: idx mismatch (expert {e})");
+                                }
+                                return false;
+                            }
+                        }
+                        let prods: Vec<(usize, Vec<usize>)> = weighted
+                            .iter()
+                            .enumerate()
+                            .map(|(e, w)| (w.prod, selections[e].idx.clone()))
+                            .collect();
+                        if combine.terms.len() != prods.len()
+                            || combine
+                                .terms
+                                .iter()
+                                .zip(&prods)
+                                .any(|((a, ia), (b, ib))| a != b || ia != ib)
+                        {
+                            if std::env::var("FLASHPROVE_DBG").is_ok() {
+                                eprintln!("dbg moe: combine terms mismatch");
+                            }
+                            return false;
+                        }
+                    }
+                    None => {
+                        if !weighted.is_empty() {
+                            return false;
+                        }
+                    }
+                }
                 if !crate::gkr::segment::verify_scatter_add(
                     &bundle.segment.commitment,
                     &claims,
                     combine,
                     &mut tr,
                 ) {
+                    if std::env::var("FLASHPROVE_DBG").is_ok() {
+                        eprintln!("dbg moe: scatter_add failed");
+                    }
                     return false;
                 }
             }
@@ -2676,6 +3135,7 @@ pub fn verify_segment_with_head(
                     input,
                     weight,
                     output,
+                    q_shift,
                     ..
                 },
                 SegmentOpProof::Norm(row_proofs),
@@ -2694,6 +3154,12 @@ pub fn verify_segment_with_head(
                 let (rows, hidden) = (meta.logical_rows, meta.logical_cols);
                 // The verifier supplies γ itself; it never reads it from the proof.
                 let Some(w) = weights.iter().find(|w| w.name == *weight) else {
+                    if std::env::var("FLASHPROVE_DBG").is_ok() {
+                        eprintln!(
+                            "dbg: no weight `{weight}` in the verifier's subset ({} loaded)",
+                            weights.len()
+                        );
+                    }
                     return false;
                 };
                 let gamma_pub: Vec<Fp> = w
@@ -2714,7 +3180,11 @@ pub fn verify_segment_with_head(
                         &claims,
                         rp,
                         (row, hidden),
-                        (hidden, crate::model::spec::RECIP_Q as usize, digits),
+                        (
+                            hidden,
+                            (crate::model::spec::RECIP_Q as i32 - *q_shift).max(0) as usize,
+                            digits,
+                        ),
                         (rec_q, eps),
                         &gamma_pub,
                         &mut tr,
@@ -2764,11 +3234,23 @@ pub fn verify_segment_with_head(
                     output,
                     scale,
                     shift,
+                    dot_mul,
+                    dot_shift,
+                    dot_pre,
                 },
                 SegmentOpProof::Scores(per_head),
             ) => {
-                let q_shift = shift.unwrap_or(crate::model::spec::RECIP_Q);
-                let want_inv_q = Fp::new(((1i64 << q_shift) as f64 / *scale).round() as u64);
+                let (want_inv_q, q_shift) = if *dot_mul != 0 {
+                    if *dot_pre != 0 {
+                        // The dot's pre-shift needs its own claim; refuse rather than
+                        // verify the wrong scale.
+                        return false;
+                    }
+                    (Fp::new(*dot_mul), *dot_shift)
+                } else {
+                    let sh = shift.unwrap_or(crate::model::spec::RECIP_Q);
+                    (Fp::new(((1i64 << sh) as f64 / *scale).round() as u64), sh)
+                };
                 let (Some(cq), Some(ck), Some(co)) = (
                     bundle.segment.commitment.cell(q),
                     bundle.segment.commitment.cell(k),
@@ -2889,12 +3371,17 @@ pub fn verify_segment_with_head(
             }
             (
                 Op::TopK {
-                    input, choice, k, ..
+                    input,
+                    choice,
+                    k,
+                    weights,
+                    ..
                 },
                 SegmentOpProof::TopK {
                     cells,
                     rows: row_proofs,
                     lookup,
+                    weights: weights_proof,
                 },
             ) => {
                 let (Some(cs), Some(cc)) = (
@@ -2972,6 +3459,75 @@ pub fn verify_segment_with_head(
                 ) {
                     return false;
                 }
+                // The routing weights, when the op proves them: the same full-row
+                // softmax construction the attention softmax verifies.
+                match weights {
+                    None => {
+                        if weights_proof.is_some() {
+                            return false;
+                        }
+                    }
+                    Some(wname) => {
+                        let Some(wp) = weights_proof.as_ref() else {
+                            return false;
+                        };
+                        let Some(cw) = bundle.segment.commitment.cell(wname) else {
+                            return false;
+                        };
+                        if wp.cells.scores != cs
+                            || wp.cells.probs != cw
+                            || wp.cells.nrm != cw
+                            || wp.rows.len() != rows
+                        {
+                            return false;
+                        }
+                        if !crate::gkr::requant::verify_requant(
+                            &bundle.segment.commitment,
+                            &claims,
+                            &wp.requant,
+                            (rows * e, crate::model::spec::RECIP_Q as usize, digits),
+                            &mut tr,
+                        ) {
+                            return false;
+                        }
+                        for (row, rp) in wp.rows.iter().enumerate() {
+                            if rp.cells.scores != cs || rp.cells.probs != cw {
+                                return false;
+                            }
+                            if !crate::gkr::nonlinear::verify_softmax_row(
+                                &bundle.segment.commitment,
+                                &claims,
+                                rp,
+                                (row, e, e - 1),
+                                (bounds.exp_lo, rp.row_max.tstar),
+                                rec_q,
+                                &mut tr,
+                            ) {
+                                return false;
+                            }
+                        }
+                        if !crate::gkr::logup::verify_lookup2(
+                            &bundle.segment.commitment,
+                            &claims,
+                            &wp.lookup,
+                            &bounds.exp_table(alpha, beta),
+                            (rows * e, bounds.exp_big_n()),
+                            &mut tr,
+                        ) {
+                            return false;
+                        }
+                        if !crate::gkr::logup::verify_lookup2(
+                            &bundle.segment.commitment,
+                            &claims,
+                            &wp.over_lookup,
+                            &crate::gkr::nonlinear::max_table(bounds.exp_lo, alpha, beta),
+                            (rows * e, crate::gkr::nonlinear::max_big_n(bounds.exp_lo)),
+                            &mut tr,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
             }
             (Op::Rope { input, theta, .. }, SegmentOpProof::Rope(rp)) => {
                 let Some(ci) = bundle.segment.commitment.cell(input) else {
@@ -2996,7 +3552,14 @@ pub fn verify_segment_with_head(
                     return false;
                 }
             }
-            (Op::Embed { weight, output }, SegmentOpProof::Embed(p)) => {
+            (
+                Op::Embed {
+                    weight,
+                    output,
+                    q_shift,
+                },
+                SegmentOpProof::Embed(p),
+            ) => {
                 let dbg = std::env::var("FLASHPROVE_DBG").is_ok();
                 let Some(co) = bundle.segment.commitment.cell(output) else {
                     if dbg {
@@ -3034,6 +3597,12 @@ pub fn verify_segment_with_head(
                     (m.logical_rows, m.logical_cols)
                 };
                 let Some(w) = weights.iter().find(|w| w.name == *weight) else {
+                    if dbg {
+                        eprintln!(
+                            "dbg: embed: no weight `{weight}` in the subset ({} loaded)",
+                            weights.len()
+                        );
+                    }
                     return false;
                 };
                 if !crate::gkr::nonlinear::verify_embed(
@@ -3044,6 +3613,7 @@ pub fn verify_segment_with_head(
                     p,
                     window,
                     (l, hidden, w.rows),
+                    *q_shift,
                     &mut tr,
                 ) {
                     return false;
@@ -3289,6 +3859,7 @@ mod tests {
             weight: "w".into(),
             output: "out".into(),
             eps: 1e-6,
+            q_shift: 0,
         }];
         assert!(matches!(
             prove_segment(&unsupported, &cells, Params::default()),
@@ -3333,6 +3904,7 @@ mod tests {
                 weight: "w".into(),
                 output: "n".into(),
                 eps: 1e-6,
+                q_shift: 0,
             },
             Op::Rope {
                 input: "n".into(),
@@ -3363,6 +3935,7 @@ mod tests {
             output: "y".into(),
             choice: "c".into(),
             k: 1,
+            weights: None,
         })
         .unwrap();
         assert_eq!(sh.of("c"), Some(&[2, 3][..]));
@@ -3381,6 +3954,7 @@ mod tests {
             sh.apply(&Op::Embed {
                 weight: "w".into(),
                 output: "e".into(),
+                q_shift: 0,
             }),
             Err(DriverError::Unsupported("embed"))
         ));
@@ -4107,6 +4681,7 @@ mod tests {
             weight: "g".into(),
             output: "out".into(),
             eps: 0.0,
+            q_shift: 0,
         }];
         let weights = vec![gamma.clone()];
         let bundle = prove_segment_with_weights(
@@ -4324,6 +4899,10 @@ mod tests {
             output: "out".into(),
             scale: 1.0,
             shift: Some(rq),
+            // The legacy scale: `requant(dot * 2^rq / 1.0, rq)`.
+            dot_mul: 1 << rq,
+            dot_shift: rq,
+            dot_pre: 0,
         }];
         let bundle = prove_segment_with_weights(
             &ops,
@@ -4526,6 +5105,7 @@ mod tests {
             output: "scores".into(),
             choice: "choice".into(),
             k,
+            weights: None,
         }];
         let bundle = prove_segment_with_weights(
             &ops,
@@ -4629,7 +5209,7 @@ mod tests {
             intermediate: 2,
         };
         let (vocab, hidden) = (4usize, 2usize);
-        let emb_vals: Vec<i8> = (0..(vocab * hidden) as i8).map(|i| i - 3).collect();
+        let emb_vals: Vec<i16> = (0..(vocab * hidden) as i16).map(|i| i - 3).collect();
         let emb = WeightMatrix::new("emb", vocab, hidden, emb_vals.clone());
         let window = vec![2usize, 0, 3];
         let l = window.len();
@@ -4645,6 +5225,7 @@ mod tests {
         let ops = vec![Op::Embed {
             weight: "emb".into(),
             output: "out".into(),
+            q_shift: 0,
         }];
         let weights = vec![emb.clone()];
         let mut c = crate::pcs::whir_stacked::Committer::new();

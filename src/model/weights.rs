@@ -48,7 +48,10 @@ impl WeightIndex {
             let rows = read_u32(&mut r)? as usize;
             let cols = read_u32(&mut r)? as usize;
             let offset = r.stream_position()?;
-            let len = (rows * cols) as i64;
+            // `int8` values followed by a little-endian `f32` quantisation scale, which
+            // only the Python engine reads.
+            // `int16` values followed by a little-endian `f32` quantisation scale.
+            let len = (rows * cols * 2) as i64 + 4;
             r.seek(SeekFrom::Current(len))?;
             order.push(name.clone());
             entries.insert(
@@ -84,13 +87,17 @@ impl WeightIndex {
         })?;
         let mut file = File::open(&self.path)?;
         file.seek(SeekFrom::Start(e.offset))?;
-        let mut raw = vec![0u8; e.rows * e.cols];
+        // `int16` values: two bytes each.
+        let mut raw = vec![0u8; e.rows * e.cols * 2];
         file.read_exact(&mut raw)?;
         Ok(WeightMatrix {
             name: name.to_string(),
             rows: e.rows,
             cols: e.cols,
-            values: raw.into_iter().map(|b| b as i8).collect(),
+            values: raw
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect(),
         })
     }
 }

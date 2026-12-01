@@ -16,8 +16,12 @@ pub fn load_weights_bin(path: &std::path::Path) -> flashprove::model::Weights {
         r += name_len;
         let rows = read_u32(&bytes, &mut r) as usize;
         let cols = read_u32(&bytes, &mut r) as usize;
-        let values = bytes[r..r + rows * cols].iter().map(|&b| b as i8).collect();
-        r += rows * cols;
+        let values = bytes[r..r + rows * cols * 2]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        // `int8` values, then the `f32` quantisation scale the Python engine uses.
+        r += rows * cols * 2 + 4;
         weights.push(WeightMatrix {
             name,
             rows,
@@ -49,11 +53,15 @@ pub fn load_weights_bin_subset(
         let rows = read_u32(&bytes, &mut r) as usize;
         let cols = read_u32(&bytes, &mut r) as usize;
         let values = if keep(&name) {
-            bytes[r..r + rows * cols].iter().map(|&b| b as i8).collect()
+            bytes[r..r + rows * cols * 2]
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect()
         } else {
             Vec::new()
         };
-        r += rows * cols;
+        // `int8` values, then the `f32` quantisation scale the Python engine uses.
+        r += rows * cols * 2 + 4;
         weights.push(WeightMatrix {
             name,
             rows,

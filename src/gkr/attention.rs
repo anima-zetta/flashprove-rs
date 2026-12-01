@@ -176,7 +176,14 @@ pub fn verify_scores(
     tr: &mut Transcript,
 ) -> bool {
     let cells = proof.cells.clone();
+    let dbg = std::env::var("FLASHPROVE_DBG").is_ok();
     if proof.dims != (log_l, log_d, log_h) || proof.head != head || proof.inv_q != inv_q {
+        if dbg {
+            eprintln!(
+                "dbg scores h{head}: params dims {:?} vs {:?}, head {} vs {head}, inv_q {} vs {inv_q}",
+                proof.dims, (log_l, log_d, log_h), proof.head, proof.inv_q
+            );
+        }
         return false;
     }
     let (Some(m_q), Some(m_out)) = (
@@ -199,6 +206,9 @@ pub fn verify_scores(
         &proof.mm,
         tr,
     ) {
+        if dbg {
+            eprintln!("dbg scores h{head}: matmul claim failed");
+        }
         return false;
     }
 
@@ -234,6 +244,9 @@ pub fn verify_scores(
     }
 
     if !verify_requant(commitment, claims, &proof.requant, (n, k, digits), tr) {
+        if dbg {
+            eprintln!("dbg scores h{head}: requant failed (n {n} k {k} digits {digits})");
+        }
         return false;
     }
 
@@ -255,7 +268,11 @@ pub fn verify_scores(
         return false;
     };
     let _ = m_q;
-    linear_finish(&h, &z, cf, v) && proof.s_v.0 == proof.out_v.0
+    let ok = linear_finish(&h, &z, cf, v);
+    if dbg && !(ok && proof.s_v.0 == proof.out_v.0) {
+        eprintln!("dbg scores h{head}: s/out tie failed (finish {ok})");
+    }
+    ok && proof.s_v.0 == proof.out_v.0
 }
 
 /// The cells one `weighted_v` head touches.

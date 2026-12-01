@@ -277,17 +277,21 @@ pub const ROPE_Q: usize = 15;
 
 pub fn rotate(inp: &[i64], rows: usize, heads: usize, d: usize, theta: f64) -> Vec<i64> {
     let mut rot = vec![0i64; rows * d];
+    let half = d / 2;
     for r in 0..rows {
         // The rotation angle is the sequence position, i.e. `row / heads` in a
         // `[pos, head, dim]` cell.
         let pos = if heads == 0 { r } else { r / heads };
-        for j in 0..(d / 2) {
-            let i = r * d + 2 * j;
+        for j in 0..half {
+            // LLaMA / OLMoE pairing (`rotate_half`): element j rotates with element
+            // j + d/2, not with its neighbour.
+            let i = r * d;
             let angle = (pos as f64) * theta.powf(-((2 * j) as f64) / d as f64);
             let c = (angle.cos() * 32768.0).round() as i64;
             let s = (angle.sin() * 32768.0).round() as i64;
-            rot[i] = inp[i] * c - inp[i + 1] * s;
-            rot[i + 1] = inp[i] * s + inp[i + 1] * c;
+            let (a, b) = (inp[i + j], inp[i + half + j]);
+            rot[i + j] = a * c - b * s;
+            rot[i + half + j] = a * s + b * c;
         }
     }
     rot
@@ -296,15 +300,17 @@ pub fn rotate(inp: &[i64], rows: usize, heads: usize, d: usize, theta: f64) -> V
 /// `Rᵀ·r`, block-diagonal per row (the verifier rebuilds this from `r` alone).
 fn rotate_t(r: &[Fp], rows: usize, heads: usize, d: usize, theta: f64) -> Vec<Fp> {
     let mut rt = vec![Fp::new(0); rows * d];
+    let half = d / 2;
     for row in 0..rows {
         let pos = if heads == 0 { row } else { row / heads };
-        for j in 0..(d / 2) {
-            let i = row * d + 2 * j;
+        for j in 0..half {
+            let i = row * d;
             let angle = (pos as f64) * theta.powf(-((2 * j) as f64) / d as f64);
             let c = fp_i64((angle.cos() * 32768.0).round() as i64);
             let s = fp_i64((angle.sin() * 32768.0).round() as i64);
-            rt[i] = r[i] * c + r[i + 1] * s;
-            rt[i + 1] = -r[i] * s + r[i + 1] * c;
+            let (a, b) = (r[i + j], r[i + half + j]);
+            rt[i + j] = a * c + b * s;
+            rt[i + half + j] = -a * s + b * c;
         }
     }
     rt
@@ -785,6 +791,7 @@ pub fn claim_embed(
     weight: &mut crate::pcs::whir_stacked::SegmentProver,
     weight_cell: usize,
     weight_name: &str,
+    q_shift: i32,
     tr: &mut Transcript,
 ) -> EmbedSegmentProof {
     assert_eq!(window.len(), l, "one window position per row");
@@ -827,8 +834,9 @@ pub fn claim_embed(
         // A mismatch means the window the proof asserts is not the window the trace
         // ran: every later op is then unprovable, so fail here rather than emit a
         // proof the verifier can only reject (`embed` is the first op of segment 0).
+        let lifted = scale_embed(weight_value, q_shift);
         assert_eq!(
-            out_value, weight_value,
+            out_value, lifted,
             "embed row {t}: the trace's embedding is not the embedding of window token {token} \
              (the trace and the prompt/output/fill files disagree)"
         );
@@ -850,6 +858,17 @@ pub fn claim_embed(
     }
 }
 
+/// `value * 2^q_shift` for a non-negative shift, `value >> -q_shift` for a negative one:
+/// the embedding's lift to the stream's fixed-point Q, which may go either way.
+fn scale_embed(value: Ext, q_shift: i32) -> Ext {
+    assert!(
+        q_shift >= 0,
+        "embed needs a non-negative lift (got {q_shift}): the weight scale is finer than \
+         Q(Q_STREAM), so raise Q_STREAM rather than truncating the table's integers"
+    );
+    value * Ext::from(Fp::new(1u64 << q_shift as u32))
+}
+
 /// Verify an [`EmbedSegmentProof`]; `w_com`/`w_proof` are the tensor's.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_embed(
@@ -860,9 +879,11 @@ pub fn verify_embed(
     proof: &EmbedSegmentProof,
     window: &[usize],
     (l, hidden, vocab): (usize, usize, usize),
+    q_shift: i32,
     tr: &mut Transcript,
 ) -> bool {
     let dbg = std::env::var("FLASHPROVE_DBG").is_ok();
+    let lift = q_shift;
     if window.len() != l {
         if dbg {
             eprintln!("dbg embed: window {} vs l {l}", window.len());
@@ -936,7 +957,7 @@ pub fn verify_embed(
             return false;
         }
         if claim_value_at_id(commitment, claims, proof.out, &out_point) != Some(row.out_value)
-            || row.out_value != row.weight_value
+            || row.out_value != scale_embed(row.weight_value, lift)
         {
             if dbg {
                 let c = claim_value_at_id(commitment, claims, proof.out, &out_point);

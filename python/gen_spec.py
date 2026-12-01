@@ -8,17 +8,35 @@ the verifier and the reference engine (`python/calibrate.py` produces it).
 
 import argparse
 import json
+import math
 import os
 import sys
 
-from run_integer import RECIP_Q, op_role
+from run_integer import EXP_SHIFT, QK_RED, Q_STREAM, RECIP_Q, op_role
+
+# The expert path can carry extra fractional bits (`act ⊙ up` multiplies two small values).
+# Measured: +2 and +4 are both inside the noise (identical `moe` and `residual_2` once the
+# silu table stopped clipping at `±2^15`). The product's resolution is not what limits the
+# MoE — the router's selection is (6-7 of 8 experts agree with the float model).
+EXPERT_LIFT = 0
 
 # Starting shift for an uncalibrated matmul role (the old global constant).
 SEED_MM = 4
 
 
+def shift_from_scale(scale: float) -> int:
+    """`-log2(scale)`: the right shift that keeps a matmul's output in Q(ACT_Q).
+
+    The input is `x_real * 2^Q` and the weight `w_real / scale`, so the accumulator is
+    `2^Q / scale` times the real product; dividing by `1/scale` puts it back at `2^Q`.
+    """
+    if not scale or scale <= 0:
+        return 0
+    return max(0, round(-math.log2(scale)))
+
+
 def gen_spec(cfg: dict, shifts: dict, sparse_moe: bool = True,
-             lm_shards: int = 8) -> dict:
+             lm_shards: int = 8, store=None, q_shifts: bool = False) -> dict:
     hidden = cfg["hidden_size"]
     layers = cfg["num_hidden_layers"]
     heads = cfg["num_attention_heads"]
@@ -105,7 +123,12 @@ def gen_spec(cfg: dict, shifts: dict, sparse_moe: bool = True,
         ops.append({"op": "rope", "input": f"{p}.k_normed_heads", "output": f"{p}.k_rot", "theta": theta})
         cells += [f"{p}.q_rot", f"{p}.k_rot"]
         ops.append({"op": "scores", "q": f"{p}.q_rot", "k": f"{p}.k_rot",
-                    "output": f"{p}.scores", "scale": head_dim ** 0.5})
+                    "output": f"{p}.scores", "scale": head_dim ** 0.5,
+                    # The engine needs the QK-norm quantisation scales to express the
+                    # score in real nats (see `run_integer.scores`), and — in one-Q mode —
+                    # the number of fractional bits the two dot operands carry, which the
+                    # product doubles.
+                    "q_norm": f"{p}.q_norm", "k_norm": f"{p}.k_norm"})
         ops.append({"op": "causal_softmax", "input": f"{p}.scores", "output": f"{p}.attn_weights"})
         ops.append({"op": "weighted_v", "weights": f"{p}.attn_weights", "v": f"{p}.v_heads",
                     "output": f"{p}.attn_heads"})
@@ -124,8 +147,11 @@ def gen_spec(cfg: dict, shifts: dict, sparse_moe: bool = True,
         ops.append({"op": "matmul", "input": f"{p}.norm_moe", "weight": f"{p}.router",
                     "output": f"{p}.router_logits"})
         ops.append({"op": "top_k", "input": f"{p}.router_logits", "output": f"{p}.router_logits",
-                    "choice": f"{p}.expert_choice", "k": active})
-        cells += [f"{p}.router_logits", f"{p}.expert_choice"]
+                    "choice": f"{p}.expert_choice", "k": active,
+                    # The routing weights: the router softmax over all experts, restricted
+                    # to the selection by the combine.
+                    "weights": f"{p}.expert_weight"})
+        cells += [f"{p}.router_logits", f"{p}.expert_choice", f"{p}.expert_weight"]
 
         # Each expert runs only on the positions that selected it (`sparse_moe`), or on
         # every position (`weighted_sum` masks afterwards). The former is 8x less work
@@ -152,7 +178,8 @@ def gen_spec(cfg: dict, shifts: dict, sparse_moe: bool = True,
             cells += [f"{e_}.gate", f"{e_}.up", f"{e_}.act", f"{e_}.h", f"{e_}.down"]
         combine = "moe_combine" if sparse_moe else "weighted_sum"
         ops.append({"op": combine, "choice": f"{p}.expert_choice",
-                    "terms": terms, "output": f"{p}.moe"})
+                    "terms": terms, "output": f"{p}.moe",
+                    "weights": f"{p}.expert_weight"})
         cells.append(f"{p}.moe")
 
         ops.append({"op": "add", "inputs": [f"{p}.residual_1", f"{p}.moe"],
@@ -188,8 +215,83 @@ def gen_spec(cfg: dict, shifts: dict, sparse_moe: bool = True,
         elif kind == "scores":
             op["shift"] = int(shifts.get(role, RECIP_Q))
 
-    if missing and shifts:
+    if missing and shifts and store is None:
         sys.exit(f"no calibrated shift for {sorted(set(missing))}; re-run python/calibrate.py")
+
+    # With the weights at hand, every shift is derived from its own tensor's quantisation
+    # scale instead of calibrated for range: that keeps one Q across the whole stream.
+    #
+    # Off by default: `norm` still emits `gamma` units rather than Q, and its reciprocal
+    # (`2^RECIP_Q / rms`) underflows once the stream is lifted to Q, so the whole stream
+    # can only move to one Q once `Op::Norm` carries its own shift through the prover.
+    # With the weights at hand every shift is derived, so that one fixed-point Q holds
+    # across the residual stream: `embed` and every `norm` lift their output to
+    # Q(Q_STREAM); each `matmul` divides by its own weight scale, which keeps the input's
+    # Q; `mul` shifts by Q_STREAM because it multiplies two Q values; `add` adds exactly.
+    # Without that, each op lands on its own power-of-two scale and any residual add mixes
+    # mismatched magnitudes (a 4x error here is enough to lose the model).
+    if store is not None:
+        for op in ops:
+            kind = op["op"]
+            if kind in ("embed", "norm"):
+                # `q_norm`/`k_norm` target the reduced q/k scale, not the stream's: they are
+                # the last thing applied before `q·k`, and that product has to fit a cell.
+                q_out = Q_STREAM
+                if op["weight"].endswith(("q_norm", "k_norm")):
+                    q_out = Q_STREAM - QK_RED
+                # May be *negative*: a finer weight scale (a narrower step) needs fewer
+                # fractional bits to land on Q, and clamping it at zero silently skips the
+                # adjustment (that is what made a 15-bit run come out 64x too large).
+                q_shift = round(math.log2(store.scale(op["weight"]) * (1 << q_out)))
+                if kind == "embed" and q_shift < 0:
+                    sys.exit(
+                        f"{op['weight']}: the weight scale is finer than Q({Q_STREAM}) "
+                        f"(q_shift {q_shift}); raise Q_STREAM"
+                    )
+                op["q_shift"] = q_shift
+            elif kind == "matmul":
+                sh = shift_from_scale(store.scale(op["weight"]))
+                # q/k sit lower so `q·k` fits a committed cell; the score's multiplier
+                # below accounts for it.
+                if op["weight"].endswith(("q_proj", "k_proj")):
+                    sh += QK_RED
+                # The router's logits feed the exp table, whose unit is fixed at
+                # 2^-EXP_SHIFT: give the router its own reduced Q so the softmax's
+                # exponent arguments are in that unit whatever the stream's Q is.
+                elif op["weight"].endswith(".router"):
+                    sh += max(0, Q_STREAM - EXP_SHIFT)
+                # The expert path keeps `EXPERT_LIFT` extra fractional bits from the
+                # projections through to `down_proj`, which puts them back.
+                elif op["weight"].endswith(("gate_proj", "up_proj")):
+                    sh = max(0, sh - EXPERT_LIFT)
+                elif op["weight"].endswith("down_proj"):
+                    sh += EXPERT_LIFT
+                op["shift"] = sh
+            elif kind == "mul":
+                op["shift"] = Q_STREAM + EXPERT_LIFT
+            elif kind == "add":
+                op["shift"] = None
+            elif kind == "scores":
+                op["shift"] = 0
+                # `score = (dot >> dot_pre) * dot_mul >> dot_shift`, in 2^-EXP_SHIFT nats.
+                #
+                # Two bounds fix the constants. The score is at most ~32 nats = 2^17 units,
+                # and the pre-shifted dot times the multiplier is a committed cell, so
+                # `2^17 * dot_mul <= 2^30` — that caps `dot_shift`. And the multiplier has
+                # to land on `c` with ~1% accuracy, so it needs ~7 bits: `c * 2^(pre+shift)
+                # >= 2^7`. `dot_pre` exists only to keep the dot below 2^24 once a finer
+                # weight scale has grown it; it is 0 at the current layout.
+                c = (1 << EXP_SHIFT) / (
+                    op["scale"] * (1 << (2 * (Q_STREAM - QK_RED)))
+                )
+                # The dot's size is set by the layout, not by `c`: its operands live at
+                # `Q_STREAM - QK_RED`, so it can reach `2^(2*(Q_STREAM-QK_RED)+8)`. Keep the
+                # *committed* dot at 2^24 with the pre-shift; at the current layout that is
+                # `0` and the constants below are exactly the ones the proof already uses.
+                pre = max(0, (2 * (Q_STREAM - QK_RED) + 8) - 24)
+                op["dot_pre"] = pre
+                op["dot_shift"] = 11
+                op["dot_mul"] = max(1, round(c * (1 << (pre + op["dot_shift"]))))
 
     return {"dims": dims, "weights": weights, "ops": ops, "cells": cells,
             "head": head_cells}
@@ -204,6 +306,11 @@ def main() -> None:
                         help="run every expert on every position (the pre-sparse layout)")
     parser.add_argument("--lm-shards", type=int, default=8,
                         help="how many row shards the output projection is split into")
+    parser.add_argument("--weights", default=None,
+                        help="weights file: derive every shift from its tensor's scale")
+    parser.add_argument("--q-shifts", action="store_true", default=True,
+                        help="one fixed-point Q for the whole stream (the default when "
+                             "--weights is given)")
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -212,7 +319,12 @@ def main() -> None:
     if os.path.exists(args.shifts):
         with open(args.shifts) as f:
             shifts = json.load(f)
-    spec = gen_spec(cfg, shifts, sparse_moe=not args.dense_moe, lm_shards=args.lm_shards)
+    store = None
+    if args.weights and os.path.exists(args.weights):
+        from weights import WeightStore
+        store = WeightStore(args.weights)
+    spec = gen_spec(cfg, shifts, sparse_moe=not args.dense_moe, lm_shards=args.lm_shards,
+                    store=store, q_shifts=False)
     with open(args.out, "w") as f:
         json.dump(spec, f, indent=1)
     print(f"wrote {args.out}: {len(spec['weights'])} weights, "

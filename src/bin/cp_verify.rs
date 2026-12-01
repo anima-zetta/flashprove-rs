@@ -40,6 +40,9 @@ struct Args {
     /// The cell holding the last logits row (the head's input).
     #[arg(long, default_value = "logits")]
     head_cell: String,
+    /// Verify one segment of a single-segment proof (from `cp_prove --only s`).
+    #[arg(long)]
+    only: Option<usize>,
 }
 
 fn main() -> ExitCode {
@@ -81,7 +84,7 @@ fn main() -> ExitCode {
         args.segments,
         &head_cells,
     );
-    if plan.len() != file.segments.len() {
+    if args.only.is_none() && plan.len() != file.segments.len() {
         println!("reject (segment count)");
         return ExitCode::FAILURE;
     }
@@ -155,7 +158,18 @@ fn main() -> ExitCode {
             scope.spawn(move || flashprove::gkr::driver::verify_links(file, spec, segments))
         };
         let mut handles = Vec::with_capacity(file.segments.len());
-        for (s, bundle) in file.segments.iter().enumerate() {
+        let single = args
+            .only
+            .map(|s| (s, &file.segments[0]))
+            .into_iter()
+            .chain(std::iter::empty());
+        let iter: Vec<(usize, &flashprove::gkr::driver::SegmentBundle)> =
+            if args.only.is_some() {
+                single.collect()
+            } else {
+                file.segments.iter().enumerate().collect()
+            };
+        for (s, bundle) in iter {
             let heads = heads_for(s);
             let ops = &per_segment[s];
             let published = &published;

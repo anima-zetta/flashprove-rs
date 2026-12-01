@@ -144,9 +144,16 @@ pub fn verify_requant(
     (n, k, digits): (usize, usize, usize),
     tr: &mut Transcript,
 ) -> bool {
+    let dbg = std::env::var("FLASHPROVE_DBG").is_ok();
     // `digits` is the public *cap*: a narrower decomposition is a tighter range
     // check, so any `proof.digits <= digits` is sound and a wider one is not.
     if proof.n != n || proof.k != k || proof.digits > digits || proof.digits == 0 {
+        if dbg {
+            eprintln!(
+                "dbg requant: params proof (n {}, k {}, digits {}) vs want (n {n}, k {k}, digits {digits})",
+                proof.n, proof.k, proof.digits
+            );
+        }
         return false;
     }
     let c = proof.cells.clone();
@@ -162,10 +169,16 @@ pub fn verify_requant(
         tr.observe_val(Fp::new(id as u64));
     }
 
-    if !verify_mul(commitment, claims, &proof.mul_ss, tr)
-        || !verify_mul(commitment, claims, &proof.mul_sx, tr)
-        || !verify_mul(commitment, claims, &proof.mul_sout, tr)
-    {
+    if !verify_mul(commitment, claims, &proof.mul_ss, tr) {
+        if dbg { eprintln!("dbg requant: mul_ss failed (n {n} k {k})"); }
+        return false;
+    }
+    if !verify_mul(commitment, claims, &proof.mul_sx, tr) {
+        if dbg { eprintln!("dbg requant: mul_sx failed"); }
+        return false;
+    }
+    if !verify_mul(commitment, claims, &proof.mul_sout, tr) {
+        if dbg { eprintln!("dbg requant: mul_sout failed"); }
         return false;
     }
 
@@ -210,12 +223,30 @@ pub fn verify_requant(
             != b_abs_x - Ext::from(Fp::new(1u64 << k)) * b_abs_out
                 + Ext::from(Fp::new(1u64 << (k - 1))) * sum_rlc(&r)
     {
+        if dbg {
+            eprintln!(
+                "dbg requant: identities failed (k {k}): abs_x {} vs {}, abs_out {} vs {}, rem mismatch {}",
+                b_abs_x,
+                b_x - two * b_sx,
+                b_abs_out,
+                b_out - two * b_sout,
+                b_rem != b_abs_x - Ext::from(Fp::new(1u64 << k)) * b_abs_out
+                    + Ext::from(Fp::new(1u64 << (k - 1))) * sum_rlc(&r)
+            );
+        }
         return false;
     }
 
     // `rem ∈ [0, 2^k)` and `x` inside the signed digit range.
-    verify_decomp(commitment, claims, &proof.bits, (n, k), tr)
-        && verify_decomp(commitment, claims, &proof.digits_proof, (n, digits), tr)
+    if !verify_decomp(commitment, claims, &proof.bits, (n, k), tr) {
+        if dbg { eprintln!("dbg requant: bits decomp failed (n {n} k {k})"); }
+        return false;
+    }
+    if !verify_decomp(commitment, claims, &proof.digits_proof, (n, digits), tr) {
+        if dbg { eprintln!("dbg requant: digits decomp failed (n {n} digits {digits})"); }
+        return false;
+    }
+    true
 }
 
 /// `Σ r`, the RLC weight of a constant column.

@@ -40,7 +40,7 @@ fn fp(x: i64) -> Fp {
 /// The embedding tensor, flattened the way the op reads it (row-major
 /// `vocab × hidden`), as a pre-shared weight commitment.
 fn embedding_weights() -> WeightMatrix {
-    let vals: Vec<i8> = (0..N_EMB).map(|i| ((i as i64 % 7) - 3) as i8).collect();
+    let vals: Vec<i16> = (0..N_EMB).map(|i| ((i as i64 % 7) - 3) as i16).collect();
     WeightMatrix::new("embed", N_EMB, 1, vals)
 }
 

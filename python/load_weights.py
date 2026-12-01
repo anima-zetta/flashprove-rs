@@ -4,11 +4,13 @@ tensor names, quantize to int8, and write a compact binary file.
 
 Format (all little-endian):
   u32 num_tensors
-  per tensor: u16 name_len, name (utf-8), u32 rows, u32 cols, rows*cols int8
+  per tensor: u16 name_len, name (utf-8), u32 rows, u32 cols, rows*cols int16,
+              f32 quantisation scale
 """
 
 import argparse
 import json
+import math
 import os
 import struct
 
@@ -70,13 +72,32 @@ def rename(key: str) -> str:
     raise ValueError(f"unmapped key {key}")
 
 
-def quantize(t, bits=7):
+# 7 magnitude bits, stored in an `int16` file (wider storage is free: weights are only
+# ever committed tables).
+#
+# Wider weights are blocked on `scores`, not on storage: 128x finer weights grow the
+# `scores` dot by 2^14, and the single-shift score anchor cannot then express the
+# multiplier it needs (`M >= 1` with ~20 bits of resolution, while `dot * M` has to stay
+# under the field). That needs the dot requantised first, inside the op.
+WEIGHT_BITS = 7
+WEIGHT_DTYPE = np.int16
+
+
+def quantize(t, bits=WEIGHT_BITS):
+    """int16 values plus the real-units-per-step scale they were divided by.
+
+    The scale is rounded *up* to a power of two on purpose: the engine keeps one
+    fixed-point Q across the whole activation stream, and the shift that restores it is
+    `-log2(scale)`. With an arbitrary scale that shift has to be rounded, so every matmul
+    lands up to a factor of two off, and the error compounds along the layer. A
+    power-of-two scale makes every shift exact.
+    """
     w = np.asarray(t, dtype=np.float32)
     max_abs = float(np.abs(w).max())
     if max_abs == 0:
-        return np.zeros(w.shape, dtype=np.int8)
-    scale = max_abs / (2**bits - 1)
-    return np.round(w / scale).astype(np.int8)
+        return np.zeros(w.shape, dtype=WEIGHT_DTYPE), 0.0
+    scale = 2.0 ** math.ceil(math.log2(max_abs / (2**bits - 1)))
+    return np.round(w / scale).astype(WEIGHT_DTYPE), scale
 
 
 def main():
@@ -117,14 +138,18 @@ def main():
     with open(args.out, "wb") as out:
         out.write(struct.pack("<I", 0))
 
-        def emit(name, vals):
+        def emit(name, vals, scale):
             nonlocal count
             nb = name.encode("utf-8")
             rows, cols = vals.shape
             out.write(struct.pack("<H", len(nb)))
             out.write(nb)
             out.write(struct.pack("<II", rows, cols))
-            out.write(vals.astype(np.int8).tobytes())
+            out.write(vals.astype(WEIGHT_DTYPE).tobytes())
+            # The scale is what makes an integer a real number again: without it the
+            # engine cannot tell what one activation unit means, and the softmax has no
+            # way to know one nat from one hundred.
+            out.write(struct.pack("<f", float(scale)))
             count += 1
 
         for shard in shards:
@@ -137,7 +162,7 @@ def main():
                     sharded = shards_of.get(name)
                     if spec_names is not None and name not in spec_names and not sharded:
                         continue
-                    vals = quantize(read_tensor(f, data_start, name, info))
+                    vals, scale = quantize(read_tensor(f, data_start, name, info))
                     if vals.ndim == 1:
                         vals = vals.reshape(1, -1)
                     if sharded:
@@ -150,7 +175,7 @@ def main():
                                 pad = np.zeros((rows, piece.shape[1]), dtype=piece.dtype)
                                 pad[: piece.shape[0]] = piece
                                 piece = pad
-                            emit(shard_name, piece)
+                            emit(shard_name, piece, scale)
                             off += rows
                         continue
                     # The spec fixes each tensor's shape (e.g. a reduced test vocab), so
@@ -164,7 +189,7 @@ def main():
                             padded[: vals.shape[0]] = vals
                             vals = padded
                         vals = vals[:rows, :cols]
-                    emit(name, vals)
+                    emit(name, vals, scale)
             finally:
                 f.close()
         out.seek(0)

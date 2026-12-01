@@ -622,6 +622,13 @@ impl SegmentCells {
     /// Reserve (and write) an integer-valued table. Returns its cell id; an
     /// existing name keeps its first value and id.
     pub fn cell(&mut self, name: &str, rows: usize, cols: usize, values: Vec<i64>) -> usize {
+        if values.len() != rows * cols {
+            eprintln!(
+                "cell `{name}`: {rows} x {cols} = {} but {} values",
+                rows * cols,
+                values.len()
+            );
+        }
         assert_eq!(values.len(), rows * cols, "cell length");
         let n = 1usize << padded_m(rows);
         let columns: Vec<Vec<Fp>> = (0..cols)
@@ -661,6 +668,13 @@ impl SegmentCells {
         cols: usize,
         values: Vec<i64>,
     ) -> usize {
+        if values.len() != rows * cols {
+            eprintln!(
+                "cell `{name}`: {rows} x {cols} = {} but {} values",
+                rows * cols,
+                values.len()
+            );
+        }
         assert_eq!(values.len(), rows * cols, "cell length");
         let n = rows * cols;
         let d = n.next_power_of_two();
@@ -1512,6 +1526,285 @@ pub struct ScatterAddSegmentProof {
 }
 
 /// Claim the scattered sum.
+/// One random-point linear claim value.
+pub type LinPair = (Ext, LinearClaimProof);
+
+/// Claim that a cell repeats one committed **per-row** value across its columns:
+/// `bcast[r][c] == src[r]` for every `c`.
+///
+/// The scalar-multiply a softmax needs is `w[r][e] = e[r][e] · y[r]`, and a `mul` claim
+/// wants two cells of equal shape — so the reciprocal is broadcast first. Both sides are
+/// linear with public coins once the row's coins are summed, exactly like
+/// [`WeightBroadcastProof`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RowBroadcastProof {
+    pub bcast: usize,
+    pub src: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub r: Vec<Fp>,
+    pub b_bcast: LinPair,
+    pub b_src: LinPair,
+}
+
+/// [`RowBroadcastProof`]'s prover half.
+pub fn claim_row_broadcast(
+    seg: &mut CellSegment,
+    bcast: usize,
+    src: usize,
+    rows: usize,
+    cols: usize,
+    tr: &mut Transcript,
+) -> RowBroadcastProof {
+    tr.observe_val(Fp::new(bcast as u64));
+    tr.observe_val(Fp::new(src as u64));
+    let m_b = seg.cells_meta(bcast).m();
+    let (r, coins) = crate::pcs::linear_claim::sample_coins(1usize << m_b, tr);
+    let b_bcast = seg.claim_linear_id(bcast, 0, &LinearH::Dense(r.clone()), tr);
+
+    let entries: Vec<(usize, Fp)> = (0..rows)
+        .map(|row| {
+            let mut acc = Fp::new(0);
+            for c in 0..cols {
+                acc += r[row * cols + c];
+            }
+            (row, acc)
+        })
+        .filter(|(_, v)| *v != Fp::new(0))
+        .collect();
+    let len = 1usize << seg.cells_meta(src).m();
+    let b_src = seg.claim_linear_id(src, 0, &LinearH::Sparse { entries, len }, tr);
+
+    RowBroadcastProof {
+        bcast,
+        src,
+        rows,
+        cols,
+        r: coins,
+        b_bcast,
+        b_src,
+    }
+}
+
+/// [`claim_row_broadcast`]'s verifier half.
+pub fn verify_row_broadcast(
+    commitment: &CellSegmentCommitment,
+    claims: &Claims<'_>,
+    proof: &RowBroadcastProof,
+    tr: &mut Transcript,
+) -> bool {
+    tr.observe_val(Fp::new(proof.bcast as u64));
+    tr.observe_val(Fp::new(proof.src as u64));
+    let Some(meta) = commitment.cells.get(proof.bcast) else {
+        return false;
+    };
+    let (r, coins) = crate::pcs::linear_claim::sample_coins(1usize << meta.m(), tr);
+    if coins != proof.r {
+        return false;
+    }
+    let Some((z, cf)) = linear_verify(&proof.b_bcast.1, proof.b_bcast.0, tr) else {
+        return false;
+    };
+    let Some(v) = claim_value_at_id(commitment, claims, proof.bcast, &z) else {
+        return false;
+    };
+    if !linear_finish(&LinearH::Dense(r.clone()), &z, cf, v) {
+        return false;
+    }
+    let entries: Vec<(usize, Fp)> = (0..proof.rows)
+        .map(|row| {
+            let mut acc = Fp::new(0);
+            for c in 0..proof.cols {
+                acc += r[row * proof.cols + c];
+            }
+            (row, acc)
+        })
+        .filter(|(_, v)| *v != Fp::new(0))
+        .collect();
+    let len = 1usize << commitment.cells.get(proof.src).map(|c| c.m()).unwrap_or(0);
+    let h = LinearH::Sparse { entries, len };
+    let Some((z, cf)) = linear_verify(&proof.b_src.1, proof.b_src.0, tr) else {
+        return false;
+    };
+    let Some(v) = claim_value_at_id(commitment, claims, proof.src, &z) else {
+        return false;
+    };
+    let ok = linear_finish(&h, &z, cf, v);
+    if std::env::var("FLASHPROVE_DBG").is_ok() && !(ok && proof.b_bcast.0 == proof.b_src.0) {
+        eprintln!(
+            "dbg row_bcast: finish {ok}, bcast {:?} vs src {:?}",
+            proof.b_bcast.0, proof.b_src.0
+        );
+    }
+    ok && proof.b_bcast.0 == proof.b_src.0
+}
+
+/// Claim that a **broadcast** cell repeats one committed weight per row.
+///
+/// `bcast[r][c] == weights[token_of_row(r)][expert]` for every column `c`. With random
+/// coins over the whole broadcast cell both sides collapse to a *linear* functional: on
+/// the broadcast cell the coins are used as given, and on the weights cell each token's
+/// coins are the row's column sum. No product claim is needed — only the `mul` that
+/// applies the weights to the expert's output.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WeightBroadcastProof {
+    pub bcast: usize,
+    pub weights: usize,
+    pub expert: usize,
+    /// The token each gathered row came from.
+    pub idx: Vec<usize>,
+    pub r: Vec<Fp>,
+    pub b_bcast: LinPair,
+    pub b_weights: LinPair,
+}
+
+/// [`WeightBroadcastProof`]'s prover half.
+#[allow(clippy::too_many_arguments)]
+pub fn claim_weight_broadcast(
+    seg: &mut CellSegment,
+    bcast: usize,
+    weights: usize,
+    expert: usize,
+    experts: usize,
+    idx: &[usize],
+    cols: usize,
+    tr: &mut Transcript,
+) -> WeightBroadcastProof {
+    tr.observe_val(Fp::new(bcast as u64));
+    tr.observe_val(Fp::new(weights as u64));
+    tr.observe_val(Fp::new(expert as u64));
+    for &r in idx {
+        tr.observe_val(Fp::new(r as u64));
+    }
+    let m_b = seg.cells_meta(bcast).m();
+    let (r, coins) = crate::pcs::linear_claim::sample_coins(1usize << m_b, tr);
+    let b_bcast = seg.claim_linear_id(bcast, 0, &LinearH::Dense(r.clone()), tr);
+
+    // The weights side: each row's coins are the sum of that row's column coins.
+    let mut per_row: Vec<Fp> = Vec::with_capacity(idx.len());
+    for row in 0..idx.len() {
+        let mut acc = Fp::new(0);
+        for c in 0..cols {
+            acc += r[row * cols + c];
+        }
+        per_row.push(acc);
+    }
+    let mut entries: Vec<(usize, Fp)> = idx
+        .iter()
+        .enumerate()
+        .filter(|(_, &tok)| tok < usize::MAX)
+        .map(|(row, &tok)| (tok * experts + expert, per_row[row]))
+        .collect();
+    entries.retain(|(_, v)| *v != Fp::new(0));
+    let len = 1usize << seg.cells_meta(weights).m();
+    let h_w = LinearH::Sparse { entries, len };
+    let b_weights = seg.claim_linear_id(weights, 0, &h_w, tr);
+
+    WeightBroadcastProof {
+        bcast,
+        weights,
+        expert,
+        idx: idx.to_vec(),
+        r: coins,
+        b_bcast,
+        b_weights,
+    }
+}
+
+/// [`claim_weight_broadcast`]'s verifier half.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_weight_broadcast(
+    commitment: &CellSegmentCommitment,
+    claims: &Claims<'_>,
+    proof: &WeightBroadcastProof,
+    experts: usize,
+    cols: usize,
+    tr: &mut Transcript,
+) -> bool {
+    tr.observe_val(Fp::new(proof.bcast as u64));
+    tr.observe_val(Fp::new(proof.weights as u64));
+    tr.observe_val(Fp::new(proof.expert as u64));
+    for &r in &proof.idx {
+        tr.observe_val(Fp::new(r as u64));
+    }
+    let dbg = std::env::var("FLASHPROVE_DBG").is_ok();
+    let Some(meta) = commitment.cells.get(proof.bcast) else {
+        if dbg {
+            eprintln!("dbg wbcast: no bcast cell {}", proof.bcast);
+        }
+        return false;
+    };
+    let m_b = meta.m();
+    let (r, coins) = crate::pcs::linear_claim::sample_coins(1usize << m_b, tr);
+    if coins != proof.r {
+        if dbg {
+            eprintln!("dbg wbcast: coins differ (m {m_b})");
+        }
+        return false;
+    }
+
+    let Some((z, cf)) = linear_verify(&proof.b_bcast.1, proof.b_bcast.0, tr) else {
+        if dbg {
+            eprintln!("dbg wbcast: bcast linear_verify failed");
+        }
+        return false;
+    };
+    let Some(v) = claim_value_at_id(commitment, claims, proof.bcast, &z) else {
+        if dbg {
+            eprintln!("dbg wbcast: no claim at bcast {}", proof.bcast);
+        }
+        return false;
+    };
+    if !linear_finish(&LinearH::Dense(r.clone()), &z, cf, v) {
+        if dbg {
+            eprintln!("dbg wbcast: bcast finish failed");
+        }
+        return false;
+    }
+
+    let mut entries: Vec<(usize, Fp)> = proof
+        .idx
+        .iter()
+        .enumerate()
+        .map(|(row, tok)| {
+            let mut acc = Fp::new(0);
+            for c in 0..cols {
+                acc += r[row * cols + c];
+            }
+            (tok * experts + proof.expert, acc)
+        })
+        .collect();
+    entries.retain(|(_, v)| *v != Fp::new(0));
+    let len = 1usize << commitment.cells.get(proof.weights).map(|c| c.m()).unwrap_or(0);
+    let h_w = LinearH::Sparse { entries, len };
+    let Some((z, cf)) = linear_verify(&proof.b_weights.1, proof.b_weights.0, tr) else {
+        if dbg {
+            eprintln!("dbg wbcast: weights linear_verify failed");
+        }
+        return false;
+    };
+    let Some(v) = claim_value_at_id(commitment, claims, proof.weights, &z) else {
+        if dbg {
+            eprintln!("dbg wbcast: no claim at weights {}", proof.weights);
+        }
+        return false;
+    };
+    if !linear_finish(&h_w, &z, cf, v) {
+        if dbg {
+            eprintln!("dbg wbcast: weights finish failed");
+        }
+        return false;
+    }
+    let ok = proof.b_bcast.0 == proof.b_weights.0;
+    if std::env::var("FLASHPROVE_DBG").is_ok() && !ok {
+        eprintln!(
+            "dbg w_bcast: bcast {:?} vs weights {:?}",
+            proof.b_bcast.0, proof.b_weights.0
+        );
+    }
+    ok
+}
+
 pub fn claim_scatter_add(
     seg: &mut CellSegment,
     out: usize,
@@ -2469,7 +2762,7 @@ mod tests {
     #[test]
     fn weight_tensor_commitment_is_deterministic() {
         let mut rng = StdRng::seed_from_u64(4);
-        let vals: Vec<i8> = (0..6 * 3).map(|_| rng.random::<i8>()).collect();
+        let vals: Vec<i16> = (0..6 * 3).map(|_| rng.random::<i16>()).collect();
         let w = WeightMatrix::new("w", 6, 3, vals);
 
         // The commit phase and the prove phase must derive the same root.

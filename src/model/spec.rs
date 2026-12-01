@@ -13,7 +13,7 @@ pub fn requant(x: i64, k: u32) -> i64 {
 /// Fixed-point bits for the quantized reciprocal (`1/scale`, `1/√(·+eps)`). Chosen
 /// so every input `|x| < 2^RECIP_Q` (the norm `x·γ` stays well below this), making
 /// the integer `requant(x·inv_q, RECIP_Q)` bit-consistent with the f64 `round(x/divisor)`.
-pub const RECIP_Q: u32 = 14;
+pub const RECIP_Q: u32 = 20;
 
 pub fn silu(x: i64) -> i64 {
     let xc = x.clamp(-(1 << 15), (1 << 15) - 1);
@@ -21,9 +21,16 @@ pub fn silu(x: i64) -> i64 {
     (xf / (1.0 + (-xf).exp())).round() as i64
 }
 
+/// Units per nat in the softmax exponent. A one-nat grid clipped almost every real
+/// score difference into the same value, which flattened attention.
+pub const EXP_SHIFT: u32 = 12;
+/// Bottom of the exponent domain: 20 nats below the row maximum.
+pub const EXP_LO: i64 = -20 * (1 << EXP_SHIFT);
+
+/// `exp(x)` in units of `1 << EXP_SHIFT`, for `x` in units of `2^-EXP_SHIFT` nats.
 pub fn exp_q15(x: i64) -> i64 {
-    let xc = x.clamp(-(1 << 15), 0);
-    ((xc as f64).exp() * 32768.0).round() as i64
+    let xc = x.clamp(EXP_LO, 0);
+    ((xc as f64 / (1 << EXP_SHIFT) as f64).exp() * (1 << EXP_SHIFT) as f64).round() as i64
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -49,13 +56,25 @@ pub struct WeightSpec {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     /// window -> embedding rows [L, hidden].
-    Embed { weight: String, output: String },
+    Embed {
+        weight: String,
+        output: String,
+        /// `log2(scale_embed * 2^Q_STREAM)`: the cell is the table row shifted left by
+        /// this, so the residual stream starts at Q(Q_STREAM).
+        #[serde(default)]
+        q_shift: i32,
+    },
     /// RMSNorm (per last-dim row).
     Norm {
         input: String,
         weight: String,
         output: String,
         eps: f64,
+        /// `log2(scale_gamma * 2^ACT_Q)`: the norm's requant is `RECIP_Q - q_shift`, which
+        /// puts the output back at the stream's fixed-point Q instead of leaving it in
+        /// `int8` gamma units. Zero for a gamma whose scale is 2^-ACT_Q.
+        #[serde(default)]
+        q_shift: i32,
     },
     /// out = requant(W · input, shift), on the last dim.
     Matmul {
@@ -84,6 +103,20 @@ pub enum Op {
         scale: f64,
         #[serde(default)]
         shift: Option<u32>,
+        /// Public score scale: `score = requant((dot >> dot_pre) * dot_mul, dot_shift)`,
+        /// in units of `2^-EXP_SHIFT` nats. Both sides need the same multiplier so the
+        /// softmax exponent table has one unit; `dot_mul == 0` falls back to
+        /// `2^shift / scale`.
+        #[serde(default)]
+        dot_mul: u64,
+        #[serde(default)]
+        dot_shift: u32,
+        /// `dot` is divided by `2^dot_pre` first. A finer weight scale grows the dot by
+        /// `2^14`-scale factors, and past ~2^24 it is both too large to commit and too
+        /// coarse for the multiplier to land on `c`; the pre-shift keeps the committed dot
+        /// at a fixed size and is the identity (`0`) at the current layout.
+        #[serde(default)]
+        dot_pre: u32,
     },
     /// causal softmax over the last dim (3-D).
     CausalSoftmax { input: String, output: String },
@@ -118,6 +151,10 @@ pub enum Op {
         output: String,
         choice: String,
         k: usize,
+        /// The routing weights the router softmax produces (Q-RECIP_Q probabilities),
+        /// when the combine scales the experts by their share.
+        #[serde(default)]
+        weights: Option<String>,
     },
     /// The rows of `input` where `choice[·][expert]` is one, in increasing order.
     Gather {
@@ -131,6 +168,10 @@ pub enum Op {
         choice: String,
         terms: Vec<String>,
         output: String,
+        /// Per-token routing weights (Q14), when each expert's output is scaled by its
+        /// share instead of being summed flat.
+        #[serde(default)]
+        weights: Option<String>,
     },
     /// MoE weighted sum: out[s] = Σ_e choice[s][e] · term_e[s].
     WeightedSum {

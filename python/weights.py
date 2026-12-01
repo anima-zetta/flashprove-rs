@@ -26,6 +26,7 @@ class WeightStore:
         count = struct.unpack_from("<I", self._map, r)[0]
         r += 4
         self.index = {}
+        self.scale_of = {}
         for _ in range(count):
             name_len = struct.unpack_from("<H", self._map, r)[0]
             r += 2
@@ -34,7 +35,9 @@ class WeightStore:
             rows, cols = struct.unpack_from("<II", self._map, r)
             r += 8
             self.index[name] = (r, rows, cols)
-            r += rows * cols
+            r += rows * cols * 2
+            self.scale_of[name] = struct.unpack_from("<f", self._map, r)[0]
+            r += 4
         self.size = r
 
     def __contains__(self, name):
@@ -43,11 +46,15 @@ class WeightStore:
     def __getitem__(self, name):
         offset, rows, cols = self.index[name]
         return np.frombuffer(
-            self._map, dtype=np.int8, count=rows * cols, offset=offset
+            self._map, dtype=np.int16, count=rows * cols, offset=offset
         ).reshape(rows, cols)
 
     def get(self, name, default=None):
         return self[name] if name in self.index else default
+
+    def scale(self, name):
+        """Real value of one integer step of this tensor."""
+        return self.scale_of.get(name, 1.0)
 
     def names(self):
         return self.index.keys()

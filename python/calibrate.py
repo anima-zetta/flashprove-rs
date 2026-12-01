@@ -86,7 +86,7 @@ def main() -> None:
         if args.seed else {}
     token = None
     for it in range(args.rounds):
-        spec = gen_spec(cfg, shifts)
+        spec = gen_spec(cfg, shifts, store=weights)
         stats: dict = {}
         trace = run(spec, weights, window, pos, stats=stats)
         token = trace["segments"][0]["head_token"]
@@ -127,7 +127,7 @@ def main() -> None:
           f"in {worst[1]}")
 
     json.dump(shifts, open(args.out_shifts, "w"), indent=1)
-    json_to_write = gen_spec(cfg, shifts)
+    json_to_write = gen_spec(cfg, shifts, store=weights)
     json.dump(json_to_write, open(args.out_spec, "w"), indent=1)
     print(f"wrote {args.out_shifts} and {args.out_spec}; greedy={token}")
 

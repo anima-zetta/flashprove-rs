@@ -49,11 +49,11 @@ pub struct WeightMatrix {
     pub rows: usize,
     pub cols: usize,
     /// Row-major values, len = `rows * cols`. Each entry is an 8-bit weight.
-    pub values: Vec<i8>,
+    pub values: Vec<i16>,
 }
 
 impl WeightMatrix {
-    pub fn new(name: &str, rows: usize, cols: usize, values: Vec<i8>) -> Self {
+    pub fn new(name: &str, rows: usize, cols: usize, values: Vec<i16>) -> Self {
         assert_eq!(values.len(), rows * cols, "weight matrix length");
         Self {
             name: name.to_string(),
