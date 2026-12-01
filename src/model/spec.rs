@@ -13,10 +13,14 @@ pub fn requant(x: i64, k: u32) -> i64 {
 /// Fixed-point bits for the quantized reciprocal (`1/scale`, `1/√(·+eps)`). Chosen
 /// so every input `|x| < 2^RECIP_Q` (the norm `x·γ` stays well below this), making
 /// the integer `requant(x·inv_q, RECIP_Q)` bit-consistent with the f64 `round(x/divisor)`.
-pub const RECIP_Q: u32 = 20;
+pub const RECIP_Q: u32 = 14;
+
+/// The silu table's domain, matching the engine's `SILU_LO`: this model's gate
+/// projections reach ~53k, so a `±2^15` clamp disagrees with the trace above 32,767.
+pub const SILU_LO: i64 = -(1 << 20);
 
 pub fn silu(x: i64) -> i64 {
-    let xc = x.clamp(-(1 << 15), (1 << 15) - 1);
+    let xc = x.clamp(SILU_LO, -SILU_LO - 1);
     let xf = xc as f64;
     (xf / (1.0 + (-xf).exp())).round() as i64
 }

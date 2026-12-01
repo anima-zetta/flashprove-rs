@@ -29,7 +29,7 @@ def round_half_away(x):
 
 
 # Fixed-point bits for the quantized reciprocal (matches `src/spec.rs::RECIP_Q`).
-RECIP_Q = 20
+RECIP_Q = 14
 # The softmax exponent is a lookup table over the *difference* of two scores, in units of
 # 2^-EXP_SHIFT nats. 4096 units per nat, down to -20 nats: attention differences beyond
 # that are numerically zero anyway, and a one-nat domain (the old table) clipped almost

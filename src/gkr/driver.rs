@@ -771,7 +771,15 @@ pub struct SegmentBundle {
 /// The cells an op writes.
 fn op_outputs(op: &Op) -> Vec<&str> {
     match op {
-        Op::TopK { output, choice, .. } => vec![output.as_str(), choice.as_str()],
+        Op::TopK {
+            output,
+            choice,
+            weights,
+            ..
+        } => std::iter::once(output.as_str())
+            .chain(std::iter::once(choice.as_str()))
+            .chain(weights.iter().map(|s| s.as_str()))
+            .collect(),
         Op::Gather { output, .. } | Op::MoeCombine { output, .. } => vec![output.as_str()],
         Op::Add { output, .. }
         | Op::Mul { output, .. }
@@ -2639,13 +2647,21 @@ pub fn verify_segment_with_head(
         }
         match (op, proof) {
             (Op::Silu { input, output }, SegmentOpProof::Silu(p)) => {
+                let dbg = std::env::var("FLASHPROVE_DBG").is_ok();
                 let (Some(ci), Some(co)) = (
                     bundle.segment.commitment.cell(input),
                     bundle.segment.commitment.cell(output),
                 ) else {
+                    if dbg { eprintln!("dbg silu: no cell ({input} / {output})"); }
                     return false;
                 };
                 if (p.cells.input, p.cells.output) != (ci, co) {
+                    if dbg {
+                        eprintln!(
+                            "dbg silu: ids ({}, {}) vs plan ({ci}, {co})",
+                            p.cells.input, p.cells.output
+                        );
+                    }
                     return false;
                 }
                 let rows = bundle.segment.commitment.cells[ci].rows;
@@ -2658,6 +2674,12 @@ pub fn verify_segment_with_head(
                     (rows, bounds.silu_big_n()),
                     &mut tr,
                 ) {
+                    if std::env::var("FLASHPROVE_DBG").is_ok() {
+                        eprintln!(
+                            "dbg silu: lookup failed (rows {rows}, big_n {})",
+                            bounds.silu_big_n()
+                        );
+                    }
                     return false;
                 }
             }
